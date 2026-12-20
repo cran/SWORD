@@ -18,8 +18,9 @@
 
 #' @useDynLib SWORD, .registration = TRUE
 #' @importFrom Rcpp evalCpp
+#' @importFrom Matrix sparseMatrix
 #' @importFrom stats cor median mad sd var quantile model.frame model.response delete.response na.omit na.pass reformulate model.matrix terms predict setNames
-#' @importFrom graphics par axis points legend abline barplot segments
+#' @importFrom graphics par axis points legend abline barplot segments rug axTicks lines matlines
 #' @importFrom grDevices adjustcolor
 NULL
 
@@ -58,6 +59,65 @@ NULL
   invisible(NULL)
 }
 
+# Warning issued by SWORD() whenever trees could not be grown; an error when
+# no tree at all could be grown, since the forest would be empty.
+.sword_warn_skipped <- function(n_skipped, m, first_msg) {
+  detail <- if (!is.null(first_msg))
+    paste0("; first problem: ", trimws(first_msg)) else ""
+  if (n_skipped >= m)
+    stop("none of the ", m, " trees could be grown", detail, call. = FALSE)
+  warning(n_skipped, " of ", m, " trees could not be grown and were skipped",
+          detail, call. = FALSE)
+}
+
+# TRUE if the growth of a tree stopped because of 'timeout_tree': decided on
+# the elapsed time rather than on the error message, which is translated.
+.sword_is_timeout <- function(timeout_tree, t0) {
+  !is.null(timeout_tree) &&
+    as.numeric((proc.time() - t0)[["elapsed"]]) >= 0.95 * timeout_tree
+}
+
+# Argument checks shared by TORS() and SWORD().  p is the number of columns
+# after encoding.  Each check stops with a message naming the argument.
+.sword_is_count <- function(x, min) {
+  is.numeric(x) && length(x) == 1L && is.finite(x) && x == round(x) && x >= min
+}
+.sword_is_flag <- function(x) is.logical(x) && length(x) == 1L && !is.na(x)
+.sword_check_choice <- function(x, name, choices) {
+  if (!is.character(x) || length(x) != 1L || !(x %in% choices))
+    stop(sprintf("'%s' must be one of %s.", name,
+                 paste0('"', choices, '"', collapse = ", ")), call. = FALSE)
+}
+.sword_check_tree_args <- function(p, nmin, minleaf, cp, n_perc, n_top_cor,
+                                   rf_var, rand_ntopcor, relation,
+                                   weight_scheme, type_of_svm, cost_c,
+                                   cost_nu, tolerance) {
+  bad <- function(msg) stop(msg, call. = FALSE)
+  if (!.sword_is_count(nmin, 2))     bad("'nmin' must be an integer >= 2.")
+  if (!.sword_is_count(minleaf, 1))  bad("'minleaf' must be an integer >= 1.")
+  if (!is.numeric(cp) || length(cp) != 1L || !is.finite(cp) || cp < 0)
+    bad("'cp' must be a non-negative number.")
+  if (!.sword_is_count(n_perc, 1))   bad("'n_perc' must be an integer >= 1.")
+  if (!.sword_is_count(n_top_cor, 1)) bad("'n_top_cor' must be an integer >= 1.")
+  if (!is.null(rf_var) && !(.sword_is_count(rf_var, 1) && rf_var <= p))
+    bad(sprintf(paste0("'rf_var' must be NULL or an integer between 1 and the ",
+                       "number of predictor columns after encoding (%d)."), p))
+  if (!.sword_is_flag(rand_ntopcor)) bad("'rand_ntopcor' must be TRUE or FALSE.")
+  .sword_check_choice(relation, "relation", c("Pearson", "MI"))
+  .sword_check_choice(weight_scheme, "weight_scheme", c("scale", "robust"))
+  .sword_check_choice(type_of_svm, "type_of_svm",
+                      c("C-classification", "nu-classification"))
+  if (!is.numeric(cost_c) || length(cost_c) != 1L || !is.finite(cost_c) || cost_c <= 0)
+    bad("'cost_c' must be a positive number.")
+  if (!is.numeric(cost_nu) || length(cost_nu) != 1L || !is.finite(cost_nu) ||
+      cost_nu <= 0 || cost_nu > 1)
+    bad("'cost_nu' must be a number in (0, 1].")
+  if (!is.numeric(tolerance) || length(tolerance) != 1L || !is.finite(tolerance) ||
+      tolerance <= 0)
+    bad("'tolerance' must be a positive number.")
+  invisible(NULL)
+}
+
 .sword_deviance <- function(y) {
   if (length(y) <= 1L) return(0)
   var(y) * (length(y) - 1L)
@@ -65,6 +125,17 @@ NULL
 
 .sword_top_n <- function(scores, n_top) {
   order(scores, decreasing = TRUE)[seq_len(n_top)]
+}
+
+# Random-gamma: number of predictors passed to the weighted SVM, drawn
+# uniformly from {2, ..., rf_var}.  sample(x, 1) would draw from 1:x when x
+# has length one (rf_var = 2), so the draw indexes the candidate vector
+# instead; for rf_var > 2 this consumes the random stream exactly as
+# sample() does, so results are unchanged.
+.sword_draw_gamma <- function(rf_var) {
+  if (rf_var <= 2) return(2L)
+  cand <- seq(2L, rf_var)
+  cand[sample.int(length(cand), 1L)]
 }
 
 .sword_fix_sv_colnames <- function(svm_obj, mat) {
@@ -80,42 +151,39 @@ NULL
 
   m <- rep(0.0, ncol(Covariates))
   names(m) <- colnames(Covariates)
+  sel <- colnames(w)
 
-  if (dim(w)[2L] == 1L) {
-    names(w) <- colnames(w)[1L]
-    m[names(w)] <- w
-    sd_cov       <- apply(Covariates, 2L, sd, na.rm = TRUE)
-    m_new        <- as.matrix(m) / sd_cov
+  if (all(!tree_SVM[["scaled"]])) {
+    m[sel]       <- w
+    int_unscaled <- -as.numeric(intercept)
+  } else {
+    # Back-transform to the original scale.  Only the columns used by the
+    # split have non-zero weights, so their standard deviations are the only
+    # ones needed (computing them for all columns was the main cost per node).
+    # The means and standard deviations of these columns were already
+    # computed when the node was standardised (.sword_best_split) and are
+    # reused when available.
+    if (!is.null(tree_SVM$sd_raw)) {
+      sd_sel   <- tree_SVM$sd_raw[sel]
+      mean_sel <- tree_SVM$mu[sel]
+    } else {
+      X_sel    <- Covariates[, sel, drop = FALSE]
+      sd_sel   <- apply(X_sel, 2L, sd, na.rm = TRUE)
+      mean_sel <- colMeans(X_sel)
+    }
+    m[sel]       <- as.numeric(w) / sd_sel
     int_new      <- (-intercept -
                        as.matrix(w) %*%
-                       as.matrix(colMeans(Covariates[, names(w), drop = FALSE]) /
-                                   sd_cov[names(w)]))
-    w_unscaled   <- t(m_new)
+                       as.matrix(mean_sel / sd_sel))
     int_unscaled <- -as.numeric(int_new)
-
-  } else if (all(!tree_SVM[["scaled"]])) {
-    m[colnames(w)] <- w
-    w_unscaled     <- t(as.matrix(m))
-    int_unscaled   <- -as.numeric(intercept)
-
-  } else {
-    m[colnames(w)] <- w
-    sd_cov         <- apply(Covariates, 2L, sd, na.rm = TRUE)
-    m_new          <- as.matrix(m) / sd_cov
-    int_new        <- (-intercept -
-                         as.matrix(w) %*%
-                         as.matrix(colMeans(Covariates[, colnames(w), drop = FALSE]) /
-                                     sd_cov[colnames(w)]))
-    w_unscaled     <- t(m_new)
-    int_unscaled   <- -as.numeric(int_new)
   }
 
-  coefficients <- c(w_unscaled, int_unscaled)
+  coefficients <- c(m, int_unscaled)
   # Replace all non-finite values (NA, NaN, +/-Inf): a degenerate node with a
   # constant predictor yields sd = 0 and hence Inf after back-transformation,
   # which is.na() would miss and would propagate as NA into the split test.
   coefficients[!is.finite(coefficients)] <- 0
-  names(coefficients) <- c(colnames(w_unscaled), "Int")
+  names(coefficients) <- c(colnames(Covariates), "Int")
   coefficients
 }
 
@@ -187,10 +255,19 @@ NULL
 # Applies the encoding stored at fit time to new data, ensuring identical
 # factor levels and dummy columns.
 .sword_apply_encoding <- function(X, enc) {
+  unseen <- character(0)
   for (nm in names(enc$fac_lvls)) {
-    if (nm %in% names(X))
-      X[[nm]] <- factor(as.character(X[[nm]]), levels = enc$fac_lvls[[nm]])
+    if (nm %in% names(X)) {
+      v   <- as.character(X[[nm]])
+      new <- setdiff(unique(v[!is.na(v)]), enc$fac_lvls[[nm]])
+      if (length(new))
+        unseen <- c(unseen, sprintf("%s (%s)", nm, paste(new, collapse = ", ")))
+      X[[nm]] <- factor(v, levels = enc$fac_lvls[[nm]])
+    }
   }
+  if (length(unseen))
+    warning("factor levels not seen during fitting were set to zero in all ",
+            "dummy columns: ", paste(unseen, collapse = "; "), call. = FALSE)
   for (nm in names(X))
     if (is.logical(X[[nm]])) X[[nm]] <- as.integer(X[[nm]])
 
@@ -205,6 +282,25 @@ NULL
   mm <- stats::model.matrix(enc$enc_frm, data = X, contrasts.arg = enc$contrasts)
   mm[is.na(mm)] <- 0
   as.data.frame(mm)
+}
+
+# Stops if a predictor used by the model has missing values in newdata.  Run
+# before encoding, so that missing values are not confused with unseen factor
+# levels (which are mapped to zero dummy columns).
+.sword_check_newdata_na <- function(newdata, object) {
+  vars <- if (!is.null(object$encoding)) object$encoding$enc_var_nms
+          else object$feature_names
+  vars <- intersect(vars, colnames(newdata))
+  if (!length(vars)) return(invisible(NULL))
+  has_na <- vapply(vars, function(v)
+    anyNA(if (is.data.frame(newdata)) newdata[[v]] else newdata[, v]),
+    logical(1L))
+  if (any(has_na))
+    stop("'newdata' contains missing values in predictor(s): ",
+         paste(vars[has_na], collapse = ", "),
+         ". SWORD cannot predict observations with missing predictors.",
+         call. = FALSE)
+  invisible(NULL)
 }
 
 
@@ -231,7 +327,7 @@ NULL
 # Axis-aligned fallback when the C++ solver returns all-zero weights.
 # Splits on the feature most correlated with y at its median.
 .axis_aligned_fallback <- function(x_mat, y, mu, sigma, feat_names) {
-  abs_cors <- abs(drop(cor(y, x_mat)))
+  abs_cors <- abs(drop(suppressWarnings(cor(y, x_mat))))
   abs_cors[!is.finite(abs_cors)] <- 0
   best_j   <- which.max(abs_cors)
   med_j    <- median(x_mat[, best_j])
@@ -272,10 +368,14 @@ NULL
 
   x <- as.matrix(x)
 
-  if (!is.null(rf_var) && rf_var >= n_top_cor)
+  # Predictor subspace.  The draw is also made when rf_var equals the number of
+  # columns (a permutation), as in previous versions, so that results are
+  # reproducible across versions; rf_var < n_top_cor no longer disables it.
+  if (!is.null(rf_var) && (rf_var >= n_top_cor || rf_var < ncol(x)))
     x <- x[, sample(ncol(x), ceiling(rf_var)), drop = FALSE]
 
-  non_const <- x[, apply(x, 2L, function(col) max(col) != min(col)), drop = FALSE]
+  # A column is non-constant in the node if any value differs from the first.
+  non_const <- x[, colSums(x != rep(x[1L, ], each = nrow(x))) > 0L, drop = FALSE]
 
   if (is.null(dim(non_const)) || ncol(non_const) == 0L) {
 
@@ -283,7 +383,7 @@ NULL
 
   } else if (relation == "Pearson") {
 
-    abs_cors <- abs(drop(cor(y, non_const)))
+    abs_cors <- abs(drop(suppressWarnings(cor(y, non_const))))
     names(abs_cors) <- colnames(non_const)
     abs_cors[!is.finite(abs_cors)] <- 0
 
@@ -291,7 +391,7 @@ NULL
     if (length(thresh_pass) >= 1L) {
       selected <- non_const[, thresh_pass, drop = FALSE]
     } else {
-      n_k <- if (rand_ntopcor) sample(seq(2L, rf_var), 1L) else n_top_cor
+      n_k <- if (rand_ntopcor) .sword_draw_gamma(rf_var) else n_top_cor
       selected <- non_const[,
         .sword_top_n(abs_cors, min(n_k, ncol(non_const))),
         drop = FALSE]
@@ -307,7 +407,7 @@ NULL
     mi_scores <- vapply(seq_len(ncol(disc_x)), function(i)
       infotheo::mutinformation(disc_x[, i, drop = FALSE], disc_y),
       numeric(1L))
-    n_k <- if (rand_ntopcor) sample(seq(2L, rf_var), 1L) else n_top_cor
+    n_k <- if (rand_ntopcor) .sword_draw_gamma(rf_var) else n_top_cor
     selected <- non_const[,
       .sword_top_n(mi_scores, min(n_k, ncol(non_const))),
       drop = FALSE]
@@ -317,11 +417,17 @@ NULL
   feat_names <- colnames(x_mat)
   n_obs      <- nrow(x_mat)
 
-  # Scale x (same convention as WeightSVM's internal scale = TRUE)
-  mu    <- colMeans(x_mat)
-  sigma <- apply(x_mat, 2L, sd)
+  # Scale x (same convention as WeightSVM's internal scale = TRUE).  The
+  # element-wise operations below are those of sweep(), without its overhead.
+  mu     <- colMeans(x_mat)
+  sd_raw <- apply(x_mat, 2L, sd)
+  sigma  <- sd_raw
   sigma[sigma == 0 | !is.finite(sigma)] <- 1.0
-  x_scaled <- sweep(sweep(x_mat, 2L, mu, "-"), 2L, sigma, "/")
+  x_scaled <- (x_mat - rep(mu, each = n_obs)) / rep(sigma, each = n_obs)
+  # Attach the node moments to the returned split, for the back-transformation.
+  .with_moments <- function(svm, converged) {
+    svm$mu <- mu; svm$sd_raw <- sd_raw; svm$converged <- converged; svm
+  }
 
   # Observation weights
   if (weight_scheme == "scale") {
@@ -346,8 +452,9 @@ NULL
     res <- .call_wsvm(x_scaled, y_t, weights,
                       type_of_svm, cost_c, cost_nu, tolerance)
     if (all(res$w == 0))
-      return(.axis_aligned_fallback(x_mat, y, mu, sigma, feat_names))
-    return(.make_pseudo_svm(res$w, res$b, feat_names))
+      return(.with_moments(.axis_aligned_fallback(x_mat, y, mu, sigma, feat_names),
+                         res$converged))
+    return(.with_moments(.make_pseudo_svm(res$w, res$b, feat_names), res$converged))
   }
 
   # n_perc > 1: scan candidate thresholds, pick min deviance
@@ -370,8 +477,9 @@ NULL
   res    <- .call_wsvm(x_scaled, y_t, weights,
                        type_of_svm, cost_c, cost_nu, tolerance)
   if (all(res$w == 0))
-    return(.axis_aligned_fallback(x_mat, y, mu, sigma, feat_names))
-  .make_pseudo_svm(res$w, res$b, feat_names)
+    return(.with_moments(.axis_aligned_fallback(x_mat, y, mu, sigma, feat_names),
+                         res$converged))
+  .with_moments(.make_pseudo_svm(res$w, res$b, feat_names), res$converged)
 }
 
 
@@ -413,7 +521,7 @@ NULL
   if (length(internal) == 0L)
     return(setNames(rep(0.0, length(feat_names)), feat_names))
 
-  coef_mat  <- abs(tree$scaled_coeffs[internal, -int_col, drop = FALSE])
+  coef_mat  <- abs(as.matrix(tree$scaled_coeffs[internal, -int_col, drop = FALSE]))
   row_sums  <- rowSums(coef_mat)
   row_sums[row_sums == 0] <- 1
   norm_mat  <- coef_mat / row_sums
@@ -446,12 +554,13 @@ NULL
   dev_v       <- numeric(max_nodes)
   n_obs_v     <- integer(max_nodes)
   depth_v     <- integer(max_nodes)
-  coeffs_m    <- matrix(0.0, nrow = max_nodes, ncol = p_total,
-                         dimnames = list(NULL, all_names))
-  sc_m        <- matrix(0.0, nrow = max_nodes, ncol = p_total,
-                         dimnames = list(NULL, all_names))
+  # Split coefficients are stored sparsely: only the non-zero entries of each
+  # internal node (the predictors used by the split and the intercept).
+  co_i <- co_j <- sc_i <- sc_j <- vector("list", max_nodes)
+  co_x <- sc_x <- vector("list", max_nodes)
 
   node_count <- 0L
+  n_nonconv  <- 0L   # node SVMs that reached max_iter without converging
   stack      <- vector("list", 64L)
   stack_top  <- 1L
   stack[[1L]] <- list(seq_len(nrow(x_mat)), 0L, 0L, TRUE)
@@ -494,6 +603,8 @@ NULL
                                type_of_svm = type_of_svm, cost_c = cost_c,
                                cost_nu = cost_nu, tolerance = tolerance)
 
+    if (isFALSE(nd$tree_SVM$converged)) n_nonconv <- n_nonconv + 1L
+
     y_left   <- y_sub[ nd$go_left]
     y_right  <- y_sub[!nd$go_left]
     dev_post <- .sword_deviance(y_left) + .sword_deviance(y_right)
@@ -519,8 +630,14 @@ NULL
     is_leaf_v[node_id]  <- FALSE
     dev_v[node_id]      <- dev_post
     dev_pre_v[node_id]  <- .sword_deviance(y_sub)
-    coeffs_m[node_id, ] <- co
-    sc_m[node_id, ]     <- sc
+    nz_co <- which(co != 0)
+    nz_sc <- which(sc != 0)
+    co_i[[node_id]] <- rep(node_id, length(nz_co))
+    co_j[[node_id]] <- nz_co
+    co_x[[node_id]] <- unname(co[nz_co])
+    sc_i[[node_id]] <- rep(node_id, length(nz_sc))
+    sc_j[[node_id]] <- nz_sc
+    sc_x[[node_id]] <- unname(sc[nz_sc])
 
     left_idx  <- row_idx[ nd$go_left]
     right_idx <- row_idx[!nd$go_left]
@@ -535,16 +652,24 @@ NULL
   }
 
   N <- node_count
+  as_sparse <- function(i, j, x) {
+    Matrix::sparseMatrix(i = as.integer(unlist(i)), j = as.integer(unlist(j)),
+                         x = as.numeric(unlist(x)), dims = c(N, p_total),
+                         dimnames = list(NULL, all_names), repr = "R")
+  }
+  coeffs_m <- as_sparse(co_i[seq_len(N)], co_j[seq_len(N)], co_x[seq_len(N)])
+  sc_m     <- as_sparse(sc_i[seq_len(N)], sc_j[seq_len(N)], sc_x[seq_len(N)])
   structure(
     list(
       n_nodes       = N,
+      n_nonconverged = n_nonconv,
       feature_names = feature_names,
       is_leaf       = is_leaf_v[seq_len(N)],
       left_child    = left_ch[seq_len(N)],
       right_child   = right_ch[seq_len(N)],
       leaf_mean     = leaf_mean_v[seq_len(N)],
-      coeffs        = coeffs_m[seq_len(N), , drop = FALSE],
-      scaled_coeffs = sc_m[seq_len(N), , drop = FALSE],
+      coeffs        = coeffs_m,
+      scaled_coeffs = sc_m,
       dev_presplit  = dev_pre_v[seq_len(N)],
       dev           = dev_v[seq_len(N)],
       n_obs         = n_obs_v[seq_len(N)],
@@ -563,9 +688,11 @@ NULL
 #'
 #' Grows one Tree Oblique for Regression with weighted SVM (TORS). At each
 #' internal node a Weighted-SVM classifier with a linear kernel defines the
-#' oblique splitting hyperplane as a sparse linear combination of predictors.
-#' The tree is stored in a flat (parallel vector) representation for memory
-#' efficiency and fast prediction.
+#' oblique splitting hyperplane as a linear combination of the predictors
+#' selected at that node. The tree is stored in a flat (parallel vector)
+#' representation; the split coefficients are stored as sparse matrices
+#' (\code{coeffs} on the original scale, \code{scaled_coeffs} on the scale
+#' standardised at the node), with one row per node.
 #'
 #' @param Covariates   data.frame of predictors (no response column), or a
 #'   \code{formula} for the formula interface.
@@ -573,25 +700,38 @@ NULL
 #' @param data         data.frame; required when \code{Covariates} is a formula.
 #' @param nmin         minimum node size to attempt a split (default 5).
 #' @param minleaf      minimum leaf size after a split (default round(nmin/3)).
-#' @param cp           complexity parameter: minimum relative post-split deviance
-#'                     (default 0.01; use 0 to grow the full tree).
+#' @param cp           stopping threshold (default 0.01; use 0 to grow the full
+#'   tree). A node is split only if the deviance of its two children, divided
+#'   by the deviance at the root, is at least \code{cp}; otherwise it becomes a
+#'   leaf.
 #' @param n_perc       number of candidate split thresholds to evaluate per node
 #'   (default 1). When \code{n_perc = 1} the response is dichotomised at its
 #'   median (the recommended setting). When \code{n_perc > 1} the algorithm
 #'   evaluates that many evenly-spaced quantile thresholds and picks the one
 #'   that minimises node deviance, at the cost of higher computation.
-#' @param n_top_cor     number of top-correlated features per split (default 2).
-#' @param rf_var       features randomly sub-sampled per split (default ncol(Covariates)).
-#' @param rand_ntopcor if TRUE, randomly draw the cardinality of top features (default FALSE).
-#' @param relation     feature selection criterion: \code{"Pearson"} or \code{"MI"}.
+#' @param n_top_cor    number (integer >= 1) of top-ranked predictors passed to
+#'   the weighted SVM at each node when \code{rand_ntopcor = FALSE} (default 2).
+#' @param rf_var       number of predictor columns (after one-hot encoding)
+#'   randomly sampled at each node, an integer between 1 and the number of
+#'   columns; \code{NULL} (default) uses all columns.
+#' @param rand_ntopcor if TRUE, the number of predictors passed to the weighted
+#'   SVM is drawn uniformly from \eqn{\{2, \dots, \mathtt{rf\_var}\}} at each
+#'   node (Random-\eqn{\gamma}; default FALSE).
+#' @param relation     relevance criterion used to rank the predictors:
+#'   \code{"Pearson"} or \code{"MI"} (mutual information, requires
+#'   \pkg{infotheo}). Values are matched exactly.
 #' @param weight_scheme observation weighting: \code{"scale"} or \code{"robust"}.
-#' @param type_of_svm  SVM type: \code{"C-classification"} uses the cost parameter
-#'   \code{cost_c}; \code{"nu-classification"} uses \code{cost_nu} (fraction of
-#'   margin errors/support vectors, in (0, 1]).
+#' @param type_of_svm  SVM formulation: \code{"C-classification"} (default)
+#'   uses the cost parameter \code{cost_c}; \code{"nu-classification"} uses
+#'   \code{cost_nu} to set class-specific costs \eqn{C_\pm = 1/(\nu n_\pm)},
+#'   where \eqn{n_\pm} are the class sizes in the node. This is a
+#'   \eqn{\nu}-style parametrisation of the C-SVM solved by the same solver,
+#'   not an exact \eqn{\nu}-SVM: \code{cost_nu} is not guaranteed to bound the
+#'   fraction of margin errors.
 #' @param cost_c       SVM cost parameter C; used when
 #'   \code{type_of_svm = "C-classification"} (default 1).
-#' @param cost_nu      nu parameter; used when
-#'   \code{type_of_svm = "nu-classification"} (default 0.5).
+#' @param cost_nu      parameter in (0, 1] of the \code{"nu-classification"}
+#'   formulation (default 0.5).
 #' @param tolerance    convergence tolerance for the C++ solver (default 0.001).
 #'
 #' @return An object of class \code{"tors_flat"}.
@@ -605,7 +745,7 @@ NULL
 #' Joint Conference on Neural Networks (IJCNN)}.
 #' \doi{10.1109/IJCNN.2005.1555965}
 #'
-#' Xu, T. et al. (2024). \emph{WeightSVM: Subject/Instance Weighted Support
+#' Xu, T. (2024). \emph{WeightSVM: Subject Weighted Support
 #' Vector Machines}. R package version 1.7-16.
 #' \doi{10.32614/CRAN.package.WeightSVM}
 #' @seealso \code{\link{SWORD}}, \code{\link{predict.tors_flat}}
@@ -650,6 +790,9 @@ TORS <- function(Covariates, y = NULL,
   .sword_validate(Covariates, y)
   enc   <- .sword_encode_covariates(Covariates)
   x_mat <- enc$mat
+  .sword_check_tree_args(ncol(x_mat), nmin, minleaf, cp, n_perc, n_top_cor,
+                         rf_var, rand_ntopcor, relation, weight_scheme,
+                         type_of_svm, cost_c, cost_nu, tolerance)
   if (is.null(rf_var)) rf_var <- ncol(x_mat)
 
   tree <- .sword_grow_flat(
@@ -706,18 +849,26 @@ TORS <- function(Covariates, y = NULL,
 #' @param cp           complexity parameter (default 0). Unlike \code{\link{TORS}},
 #'   forests use \code{cp = 0} (full trees) by design: bootstrap sampling provides
 #'   regularisation and unpruned trees maximise diversity.
-#' @param n_top_cor     top-correlated features per split (default 2).
+#' @param n_top_cor    number of top-ranked predictors per split when
+#'   \code{rand_ntopcor = FALSE} (default 2).
 #' @param m            number of trees (default 100).
-#' @param rf_var       features sub-sampled per split (default ncol(Covariates)).
-#' @param rand_ntopcor randomly draw top-feature cardinality (default TRUE).
+#' @param rf_var       number of predictor columns (after encoding) sampled at
+#'   each node; \code{NULL} (default) uses all columns.
+#' @param rand_ntopcor if TRUE (default), Random-\eqn{\gamma}: the number of
+#'   predictors per split is drawn from \eqn{\{2, \dots, \mathtt{rf\_var}\}}.
 #' @param relation     \code{"Pearson"} or \code{"MI"}.
 #' @param weight_scheme \code{"scale"} or \code{"robust"}.
-#' @param type_of_svm  SVM type: \code{"C-classification"} uses \code{cost_c};
-#'   \code{"nu-classification"} uses \code{cost_nu} (default \code{"C-classification"}).
+#' @param type_of_svm  SVM formulation: \code{"C-classification"} (default)
+#'   uses the cost parameter \code{cost_c}; \code{"nu-classification"} uses
+#'   \code{cost_nu} to set class-specific costs \eqn{C_\pm = 1/(\nu n_\pm)},
+#'   where \eqn{n_\pm} are the class sizes in the node. This is a
+#'   \eqn{\nu}-style parametrisation of the C-SVM solved by the same solver,
+#'   not an exact \eqn{\nu}-SVM: \code{cost_nu} is not guaranteed to bound the
+#'   fraction of margin errors.
 #' @param cost_c       SVM cost parameter C; used when
 #'   \code{type_of_svm = "C-classification"} (default 1).
-#' @param cost_nu      nu parameter; used when
-#'   \code{type_of_svm = "nu-classification"} (default 0.5).
+#' @param cost_nu      parameter in (0, 1] of the \code{"nu-classification"}
+#'   formulation (default 0.5).
 #' @param tolerance    convergence tolerance for the C++ solver (default 0.001).
 #' @param seed_bs      integer seed offset for bootstrap samples (default 25).
 #' @param parallel     if TRUE, fit trees in parallel via \code{furrr::future_map}
@@ -730,10 +881,13 @@ TORS <- function(Covariates, y = NULL,
 #'   plan set by the caller.
 #' @param oob          if TRUE, compute OOB predictions and metrics (default TRUE).
 #' @param verbose      if TRUE, print tree index during sequential fitting (default FALSE).
-#' @param timeout_tree max seconds per tree; NULL = no limit (default 300). Trees
-#'   that exceed the limit are skipped and excluded from aggregation; the count
-#'   of skipped trees is stored in \code{object$n_skipped} and printed by
-#'   \code{\link{print.sword_flat}}.
+#' @param timeout_tree maximum elapsed seconds per tree, or \code{NULL}
+#'   (default) for no limit. Trees that exceed the limit, or fail with an
+#'   error, are skipped and excluded from aggregation, with a warning; the count
+#'   of skipped trees is stored in \code{object$n_skipped}. Because the limit
+#'   depends on the speed of the machine, setting it makes results
+#'   machine-dependent. The limit is set with \code{setTimeLimit()}, which
+#'   replaces any elapsed-time limit set by the caller.
 #'
 #' @details
 #' \strong{Split threshold.} SWORD always uses \code{n_perc = 1} (median
@@ -758,9 +912,9 @@ TORS <- function(Covariates, y = NULL,
 #'
 #' @return An object of class \code{"sword_flat"}.
 #' @references
-#' Carta, A. and Frigau, L. (in press). Oblique random forests for regression via
+#' Carta, A. and Frigau, L. (2026). Oblique random forests for regression via
 #' weighted support vector machine. \emph{Advances in Data Analysis and
-#' Classification}.
+#' Classification}. \doi{10.1007/s11634-026-00719-z}
 #'
 #' Carta, A. and Frigau, L. (2025). Tree oblique for regression with weighted
 #' support vector machine. \emph{Computational Statistics}, \bold{40}, 5257--5291.
@@ -771,7 +925,7 @@ TORS <- function(Covariates, y = NULL,
 #' Joint Conference on Neural Networks (IJCNN)}.
 #' \doi{10.1109/IJCNN.2005.1555965}
 #'
-#' Xu, T. et al. (2024). \emph{WeightSVM: Subject/Instance Weighted Support
+#' Xu, T. (2024). \emph{WeightSVM: Subject Weighted Support
 #' Vector Machines}. R package version 1.7-16.
 #' \doi{10.32614/CRAN.package.WeightSVM}
 #' @seealso \code{\link{TORS}}, \code{\link{predict.sword_flat}}, \code{\link{VI_SWORD}}
@@ -812,7 +966,7 @@ SWORD <- function(
     n_workers     = 1,
     oob           = TRUE,
     verbose       = FALSE,
-    timeout_tree  = 300
+    timeout_tree  = NULL
 ) {
 
   # Formula interface: SWORD(y ~ x1 + x2, data = df)
@@ -830,6 +984,21 @@ SWORD <- function(
   enc           <- .sword_encode_covariates(Covariates)
   Covariates    <- as.data.frame(enc$mat)
   feature_names <- colnames(Covariates)
+  .sword_check_tree_args(ncol(Covariates), nmin, minleaf, cp, 1, n_top_cor,
+                         rf_var, rand_ntopcor, relation, weight_scheme,
+                         type_of_svm, cost_c, cost_nu, tolerance)
+  bad <- function(msg) stop(msg, call. = FALSE)
+  if (!.sword_is_count(m, 1))         bad("'m' must be an integer >= 1.")
+  if (!is.numeric(seed_bs) || length(seed_bs) != 1L || !is.finite(seed_bs))
+    bad("'seed_bs' must be a single number.")
+  for (nm in c("parallel", "chunk", "oob", "verbose"))
+    if (!.sword_is_flag(get(nm))) bad(sprintf("'%s' must be TRUE or FALSE.", nm))
+  if (!.sword_is_count(n_workers, 1)) bad("'n_workers' must be an integer >= 1.")
+  if (!is.null(n_chunks) && !.sword_is_count(n_chunks, 1))
+    bad("'n_chunks' must be NULL or an integer >= 1.")
+  if (!is.null(timeout_tree) &&
+      !(is.numeric(timeout_tree) && length(timeout_tree) == 1L && timeout_tree > 0))
+    bad("'timeout_tree' must be NULL or a positive number of seconds.")
   if (is.null(rf_var)) rf_var <- ncol(Covariates)
   n <- nrow(Covariates)
 
@@ -887,9 +1056,11 @@ SWORD <- function(
       if (!is.null(timeout_tree)) setTimeLimit(elapsed = Inf, transient = FALSE)
       res
     }, error = function(e) {
-      setTimeLimit(elapsed = Inf, transient = FALSE)
-      msg <<- if (grepl("time|elapsed", conditionMessage(e), ignore.case = TRUE))
-        sprintf("  [TIMEOUT] seed=%d exceeded %gs \u2014 skipped", idx$seed, timeout_tree)
+      # Reset the limit only if this function set it, so that an ordinary
+      # error does not cancel a time limit set by the user.
+      if (!is.null(timeout_tree)) setTimeLimit(elapsed = Inf, transient = FALSE)
+      msg <<- if (.sword_is_timeout(timeout_tree, t0))
+        sprintf("  [TIMEOUT] seed=%d exceeded %gs - skipped", idx$seed, timeout_tree)
       else
         sprintf("  [ERROR] seed=%d: %s", idx$seed, conditionMessage(e))
       NULL
@@ -969,12 +1140,9 @@ SWORD <- function(
     for (msg_txt in Filter(Negate(is.null), lapply(results, `[[`, "msg")))
       message(msg_txt)
     if (n_skipped > 0L) {
-    message("  Skipped trees: ", n_skipped, " / ", m)
-    if (n_skipped / m >= 0.1)
-      warning(n_skipped, " / ", m, " trees were skipped (timeout or error). ",
-              "Consider increasing 'timeout_tree' or reducing data complexity.",
-              call. = FALSE)
-  }
+      msgs <- Filter(Negate(is.null), lapply(results, `[[`, "msg"))
+      .sword_warn_skipped(n_skipped, m, if (length(msgs)) msgs[[1L]] else NULL)
+    }
 
     treeList  <- lapply(results[!skipped], `[[`, "tree")
     time_tree <- vapply(results, `[[`, numeric(1L), "time_tree")
@@ -1043,6 +1211,7 @@ SWORD <- function(
   time_oob  <- numeric(m)
   n_skipped <- 0L
 
+  skip_msgs  <- character(0)
   oob_sum    <- rep(0.0, n)
   oob_counts <- rep(0L,  n)
   oob_matrix <- matrix(NA_real_, nrow = n, ncol = m)
@@ -1073,11 +1242,14 @@ SWORD <- function(
       if (!is.null(timeout_tree)) setTimeLimit(elapsed = Inf, transient = FALSE)
       res
     }, error = function(e) {
-      setTimeLimit(elapsed = Inf, transient = FALSE)
-      if (grepl("time|elapsed", conditionMessage(e), ignore.case = TRUE))
-        message("  [TIMEOUT] Tree ", i, " exceeded ", timeout_tree, "s \u2014 skipped")
+      # Reset the limit only if this function set it (see build_tree()).
+      if (!is.null(timeout_tree)) setTimeLimit(elapsed = Inf, transient = FALSE)
+      txt <- if (.sword_is_timeout(timeout_tree, t0))
+        sprintf("  [TIMEOUT] Tree %d exceeded %gs - skipped", i, timeout_tree)
       else
-        message("  [ERROR] Tree ", i, ": ", conditionMessage(e))
+        sprintf("  [ERROR] Tree %d: %s", i, conditionMessage(e))
+      message(txt)
+      skip_msgs <<- c(skip_msgs, txt)
       NULL
     })
 
@@ -1099,13 +1271,8 @@ SWORD <- function(
     }
   }
 
-  if (n_skipped > 0L) {
-    message("  Skipped trees: ", n_skipped, " / ", m)
-    if (n_skipped / m >= 0.1)
-      warning(n_skipped, " / ", m, " trees were skipped (timeout or error). ",
-              "Consider increasing 'timeout_tree' or reducing data complexity.",
-              call. = FALSE)
-  }
+  if (n_skipped > 0L)
+    .sword_warn_skipped(n_skipped, m, if (length(skip_msgs)) skip_msgs[1L] else NULL)
 
   treeList   <- Filter(Negate(is.null), treeList)
   valid_cols <- colSums(!is.na(oob_matrix)) > 0L
@@ -1183,6 +1350,7 @@ predict.tors_flat <- function(object, newdata, ...) {
     )
   }
 
+  .sword_check_newdata_na(newdata, object)
   if (!is.null(object$encoding))
     newdata <- .sword_apply_encoding(newdata, object$encoding)
 
@@ -1191,12 +1359,17 @@ predict.tors_flat <- function(object, newdata, ...) {
   if (length(missing_cols) > 0L)
     stop("newdata missing columns: ", paste0(missing_cols, collapse = ", "))
 
-  int_col  <- which(colnames(object$coeffs) == "Int")
-  feat_col <- seq_len(ncol(object$coeffs))[-int_col]
+  coef_dense <- as.matrix(object$coeffs)   # stored sparse since 0.1.1
+  int_col  <- which(colnames(coef_dense) == "Int")
+  feat_col <- seq_len(ncol(coef_dense))[-int_col]
 
   data_mat <- as.matrix(newdata[, object$feature_names, drop = FALSE])
-  w_mat    <- object$coeffs[, feat_col, drop = FALSE]
-  int_vec  <- object$coeffs[, int_col]
+  if (anyNA(data_mat))
+    stop("'newdata' contains missing values in the predictors; ",
+         "SWORD cannot predict observations with missing predictors.",
+         call. = FALSE)
+  w_mat    <- coef_dense[, feat_col, drop = FALSE]
+  int_vec  <- coef_dense[, int_col]
 
   node <- rep(1L, nrow(data_mat))
 
@@ -1249,6 +1422,9 @@ print.tors_flat <- function(x, ...) {
     cat(sprintf("%*s: %s\n", lbl, "Correlation",          cp$relation))
     cat(sprintf("%*s: %s\n", lbl, "Weight scheme",        cp$weight_scheme))
   }
+  n_nc <- .sword_n_nonconverged(x)
+  if (n_nc > 0L)
+    cat(sprintf("%*s: %d\n", lbl, "Non-converged SVM fits", n_nc))
   cat("\n-----------------------------------------\n")
   invisible(x)
 }
@@ -1264,7 +1440,7 @@ summary.tors_flat <- function(object, ...) {
   obs_leaf   <- object$n_obs[object$is_leaf]
 
   lbl <- 25
-  cat("----------", "TORS (Tree Oblique for Regression with weighted SVM) \u2014 summary\n\n")
+  cat("----------", "TORS (Tree Oblique for Regression with weighted SVM) - summary\n\n")
 
   if (!is.null(cp)) {
     cat(sprintf("%*s: %d\n", lbl, "N observations",      cp$n))
@@ -1290,6 +1466,9 @@ summary.tors_flat <- function(object, ...) {
     cat(sprintf("%*s: %.4f\n", lbl, "Total deviance gain", sum(delta, na.rm = TRUE)))
     cat(sprintf("%*s: %.4f\n", lbl, "Avg gain per split",  mean(delta, na.rm = TRUE)))
   }
+  n_nc <- .sword_n_nonconverged(object)
+  if (n_nc > 0L)
+    cat(sprintf("%*s: %d\n", lbl, "Non-converged SVM fits", n_nc))
 
   cat("\n-----------------------------------------\n")
   invisible(object)
@@ -1341,6 +1520,7 @@ predict.sword_flat <- function(object, newdata,
     )
   }
 
+  .sword_check_newdata_na(newdata, object)
   if (!is.null(object$encoding))
     newdata <- .sword_apply_encoding(newdata, object$encoding)
 
@@ -1380,14 +1560,14 @@ print.sword_flat <- function(x, ...) {
   else NA_real_
 
   lbl <- 25
-  cat("----------", "SWORD (Support vector machine Weighted Oblique Random Decision forest)\n\n")
+  cat("----------", "SWORD (SVM-weighted oblique random forest)\n\n")
   if (!is.null(cp)) {
     cat(sprintf("%*s: %d\n",   lbl, "N observations",       cp$n))
     cat(sprintf("%*s: %d\n",   lbl, "N predictors",         cp$p))
   }
   cat(sprintf("%*s: %d\n",   lbl, "N trees",               n_trees))
   if (!is.null(cp)) {
-    cat(sprintf("%*s: %d\n",   lbl, "Predictors per split", cp$rf_var))
+    cat(sprintf("%*s: %d\n",   lbl, "Candidates per node", cp$rf_var))
     topcor_str <- if (isTRUE(cp$rand_ntopcor))
       sprintf("random [2, %d]", cp$rf_var) else as.character(cp$n_top_cor)
     cat(sprintf("%*s: %s\n",   lbl, "Top-correlated feats", topcor_str))
@@ -1397,7 +1577,7 @@ print.sword_flat <- function(x, ...) {
   if (!is.null(cp))
     cat(sprintf("%*s: %d\n",   lbl, "Min obs in leaf",      cp$minleaf))
   if (!is.null(x$RMSE)) {
-    cat(sprintf("%*s: %s\n",   lbl, "OOB stat type",        "RMSE / R\u00b2"))
+    cat(sprintf("%*s: %s\n",   lbl, "OOB stat type",        "RMSE / R2"))
     cat(sprintf("%*s: %.4f / %.4f\n", lbl, "OOB stat value", x$RMSE, x$Rsquared))
   }
   if (!is.null(cp)) {
@@ -1406,6 +1586,9 @@ print.sword_flat <- function(x, ...) {
   }
   if (!is.null(x$n_skipped) && x$n_skipped > 0L)
     cat(sprintf("%*s: %d\n",   lbl, "Skipped trees",        x$n_skipped))
+  n_nc <- .sword_n_nonconverged(x)
+  if (n_nc > 0L)
+    cat(sprintf("%*s: %d\n",   lbl, "Non-converged SVM fits", n_nc))
   cat("\n-----------------------------------------\n")
   invisible(x)
 }
@@ -1422,7 +1605,7 @@ summary.sword_flat <- function(object, ...) {
   depths   <- vapply(object$trees, function(t) max(t$depth, na.rm = TRUE), integer(1L))
 
   lbl <- 27
-  cat("----------", "SWORD (Support vector machine Weighted Oblique Random Decision forest) \u2014 summary\n\n")
+  cat("----------", "SWORD (SVM-weighted oblique random forest) - summary\n\n")
 
   if (!is.null(cp)) {
     cat(sprintf("%*s: %d\n", lbl, "N observations",       cp$n))
@@ -1430,7 +1613,7 @@ summary.sword_flat <- function(object, ...) {
   }
   cat(sprintf("%*s: %d\n",   lbl, "N trees",              n_trees))
   if (!is.null(cp)) {
-    cat(sprintf("%*s: %d\n", lbl, "Predictors per split", cp$rf_var))
+    cat(sprintf("%*s: %d\n", lbl, "Candidates per node", cp$rf_var))
     topcor_str <- if (isTRUE(cp$rand_ntopcor))
       sprintf("random [2, %d]", cp$rf_var) else as.character(cp$n_top_cor)
     cat(sprintf("%*s: %s\n", lbl, "Top-correlated feats", topcor_str))
@@ -1452,13 +1635,16 @@ summary.sword_flat <- function(object, ...) {
     cat("\n")
     cat(sprintf("%*s: %.4f\n", lbl, "OOB RMSE",  object$RMSE))
     cat(sprintf("%*s: %.4f\n", lbl, "OOB MAE",   object$MAE))
-    cat(sprintf("%*s: %.4f\n", lbl, "OOB R\u00b2",    object$Rsquared))
+    cat(sprintf("%*s: %.4f\n", lbl, "OOB R2",    object$Rsquared))
   }
 
   if (!is.null(object$n_skipped) && object$n_skipped > 0L) {
     cat("\n")
     cat(sprintf("%*s: %d\n",   lbl, "Skipped trees", object$n_skipped))
   }
+  n_nc <- .sword_n_nonconverged(object)
+  if (n_nc > 0L)
+    cat(sprintf("%*s: %d\n", lbl, "Non-converged SVM fits", n_nc))
 
   cat("\n-----------------------------------------\n")
   invisible(object)
@@ -1608,9 +1794,88 @@ VI_SWORD <- function(forest, raw = FALSE) {
 }
 
 
+# Number of node SVM fits that stopped at the iteration limit (max_iter) of the
+# coordinate-descent solver, for a tree or a forest.  Objects fitted with
+# SWORD < 0.1.1 do not record it and count as zero.
+.sword_n_nonconverged <- function(object) {
+  if (inherits(object, "tors_flat"))
+    return(if (is.null(object$n_nonconverged)) 0L else object$n_nonconverged)
+  sum(vapply(object$trees, .sword_n_nonconverged, integer(1L)))
+}
+
+
+#' Permutation variable importance for a SWORD forest
+#'
+#' Computes, for each predictor, the increase in mean squared error of the
+#' forest predictions on the data \code{X}, \code{y} when the values of that
+#' predictor are randomly permuted (Breiman, 2001).  Factors are permuted as a
+#' whole, so the importance refers to the original variable rather than to its
+#' dummy columns.  Applied to a test set, it complements \code{\link{VI_SWORD}},
+#' which is computed on the training data and favours factors with many
+#' levels.
+#'
+#' @param forest \code{sword_flat} object from \code{\link{SWORD}}.
+#' @param X      data.frame of predictors, with the columns used to fit the
+#'   forest (typically a test set).
+#' @param y      numeric response for the rows of \code{X}.
+#' @param n_rep  number of permutations per predictor; the increases are
+#'   averaged (default 1).
+#' @return Named numeric vector of increases in mean squared error, in the
+#'   order of the columns of \code{X}.  Values can be slightly negative for
+#'   irrelevant predictors.  The result depends on the random number
+#'   generator: call \code{set.seed()} first for reproducible values.
+#' @references
+#' Breiman, L. (2001). Random forests. \emph{Machine Learning}, \bold{45},
+#' 5--32. \doi{10.1023/A:1010933404324}
+#' @seealso \code{\link{VI_SWORD}}
+#' @examples
+#' \donttest{
+#' set.seed(1)
+#' X <- data.frame(matrix(rnorm(300 * 4), 300, 4,
+#'                 dimnames = list(NULL, paste0("x", 1:4))))
+#' y <- X$x1 * 2 - X$x2 + rnorm(300)
+#' forest <- SWORD(X[1:200, ], y[1:200], m = 20)
+#' set.seed(2)
+#' VI_permutation(forest, X[201:300, ], y[201:300])
+#' }
+#' @export
+VI_permutation <- function(forest, X, y, n_rep = 1L) {
+  if (!inherits(forest, "sword_flat"))
+    stop("'forest' must be a 'sword_flat' object fitted by SWORD().", call. = FALSE)
+  if (!is.data.frame(X))
+    stop("'X' must be a data.frame.", call. = FALSE)
+  if (!is.numeric(y) || length(y) != nrow(X))
+    stop("'y' must be a numeric vector with one value per row of 'X'.", call. = FALSE)
+  if (!.sword_is_count(n_rep, 1))
+    stop("'n_rep' must be an integer >= 1.", call. = FALSE)
+  base <- mean((y - predict(forest, X))^2)
+  vapply(names(X), function(v) {
+    mean(vapply(seq_len(n_rep), function(r) {
+      Xp <- X
+      Xp[[v]] <- sample(Xp[[v]])
+      mean((y - predict(forest, Xp))^2) - base
+    }, numeric(1L)))
+  }, numeric(1L))
+}
+
+
 # ==============================================================================
 # VISUALIZATION  (internal helper + two exported functions)
 # ==============================================================================
+
+# Dense coefficient matrix used for printing, with the intercept written so
+# that an observation goes to the left child when the printed left-hand side
+# is negative.  The original-scale matrix stores the intercept with the
+# convention x'w - Int < 0, so its sign is flipped here; the scaled matrix
+# already uses z'w + Int < 0.
+.sword_print_coefs <- function(tree, use_scaled) {
+  cf <- as.matrix(if (use_scaled) tree$scaled_coeffs else tree$coeffs)
+  if (!use_scaled) {
+    int_col <- which(colnames(cf) == "Int")
+    cf[, int_col] <- -cf[, int_col]
+  }
+  cf
+}
 
 # Formats a named coefficient vector as a hyperplane equation string.
 # e.g.  "0.31\u00b7lstat - 0.72\u00b7rm + 1.45 = 0"
@@ -1641,7 +1906,7 @@ VI_SWORD <- function(forest, raw = FALSE) {
   terms <- paste0(
     ifelse(sign(betas) >= 0, "+ ", "- "),
     format(round(abs(betas), digits), trim = TRUE),
-    "\u00b7", names(betas)
+    "*", names(betas)
   )
   lhs <- sub("^\\+\\s", "", paste(terms, collapse = " "))
 
@@ -1678,8 +1943,10 @@ VI_SWORD <- function(forest, raw = FALSE) {
 #' @export
 plot_tors_text <- function(tree, use_scaled = FALSE, top_k = 3L, digits = 3L) {
 
-  cat("TORS \u2014 text representation\n")
+  cat("TORS - text representation\n")
   cat(strrep("-", 60L), "\n")
+
+  coef_dense <- .sword_print_coefs(tree, use_scaled)
 
   stack <- list(list(nd = 1L, indent = 0L, branch = ""))
   while (length(stack) > 0L) {
@@ -1696,7 +1963,7 @@ plot_tors_text <- function(tree, use_scaled = FALSE, top_k = 3L, digits = 3L) {
       cat(sprintf("%sLeaf  n=%d  mean=%.4f\n",
                   prefix, tree$n_obs[nd], tree$leaf_mean[nd]))
     } else {
-      coef_row <- if (use_scaled) tree$scaled_coeffs[nd, ] else tree$coeffs[nd, ]
+      coef_row <- coef_dense[nd, ]
       eq       <- .sword_eq_string(coef_row, digits = digits, top_k = top_k)
       cat(sprintf("%sNode %d  n=%d  [ %s ]\n", prefix, nd, tree$n_obs[nd], eq))
       # Push right before left so left is popped (and printed) first
@@ -1743,9 +2010,10 @@ plot_tors_visnet <- function(tree, use_scaled = TRUE, top_k = 4L, digits = 3L) {
   if (!requireNamespace("visNetwork", quietly = TRUE))
     stop("Package 'visNetwork' is required. Install with: install.packages('visNetwork')")
 
-  N        <- tree$n_nodes
-  labels   <- character(N)
-  tooltips <- character(N)
+  N          <- tree$n_nodes
+  labels     <- character(N)
+  tooltips   <- character(N)
+  coef_dense <- .sword_print_coefs(tree, use_scaled)
 
   for (nd in seq_len(N)) {
     if (tree$is_leaf[nd]) {
@@ -1753,7 +2021,7 @@ plot_tors_visnet <- function(tree, use_scaled = TRUE, top_k = 4L, digits = 3L) {
       tooltips[nd] <- sprintf("Leaf | mean=%.4f | n=%d | dev=%.3f",
                                tree$leaf_mean[nd], tree$n_obs[nd], tree$dev[nd])
     } else {
-      coef_row  <- if (use_scaled) tree$scaled_coeffs[nd, ] else tree$coeffs[nd, ]
+      coef_row  <- coef_dense[nd, ]
       eq_short  <- .sword_eq_string(coef_row, digits = digits, top_k = top_k)
       eq_full   <- .sword_eq_string(coef_row, digits = digits, top_k = NULL)
       d_imp     <- if (!is.na(tree$dev_presplit[nd]))
@@ -1858,25 +2126,61 @@ plot_tors_visnet <- function(tree, use_scaled = TRUE, top_k = 4L, digits = 3L) {
 }
 
 # Internal: OOB MSE convergence line plot
-.plot_oob_convergence <- function(forest) {
+.plot_oob_convergence <- function(forest, main = "SWORD - OOB convergence",
+                                  ...) {
   errs <- forest$oob_errors_per_iter
   if (is.null(errs) || length(errs) == 0L)
     stop("No OOB errors found. Fit SWORD with oob = TRUE.")
 
-  m      <- length(errs)
-  i_best <- which.min(errs)
+  rmse   <- sqrt(errs)
+  m      <- length(rmse)
+  i_best <- which.min(rmse)
 
-  plot(seq_len(m), errs,
-       type = "l", lwd = 2L, col = "#3498db",
-       xlab = "Number of trees", ylab = "OOB MSE",
-       main = "SWORD \u2014 OOB convergence",
-       bty  = "l")
-  abline(h = min(errs), lty = 2L, col = "gray60")
-  points(i_best, errs[i_best], pch = 19L, col = "#e74c3c", cex = 1.4)
+  dots <- list(...)
+  .sword_merge_call(plot,
+                    list(x = seq_len(m), y = rmse, type = "l", lwd = 2L,
+                         col = "#3498db", xlab = "Number of trees",
+                         ylab = "OOB RMSE", main = main, bty = "l",
+                         yaxt = "n"),
+                    dots)
+  .sword_plain_axes(2L, dots)
+  abline(h = min(rmse), lty = 2L, col = "gray60")
+  points(i_best, rmse[i_best], pch = 19L, col = "#e74c3c", cex = 1.4)
   legend("topright",
-         legend = sprintf("min MSE = %.4f  (tree %d)", errs[i_best], i_best),
+         legend = sprintf("min RMSE = %s  (tree %d)",
+                          .sword_fmt(rmse[i_best]), i_best),
          bty = "n", text.col = "#e74c3c")
   invisible(forest)
+}
+
+# Axis with plain (non-scientific) labels and thousands separators.  The
+# labels are parallel to the axis (las = 0), so that long numbers on the
+# y-axis do not overlap the axis title.
+.sword_axis <- function(side) {
+  at <- axTicks(side)
+  axis(side, at = at, las = 0L,
+                 labels = format(at, big.mark = ",", scientific = FALSE,
+                                 trim = TRUE))
+}
+.sword_fmt <- function(x) format(signif(x, 4L), big.mark = ",",
+                                 scientific = FALSE, trim = TRUE)
+
+# Calls a plotting function with default arguments, which the arguments given
+# by the user (a list, usually list(...)) replace.
+.sword_merge_call <- function(fun, defaults, dots) {
+  defaults[names(dots)] <- dots
+  do.call(fun, defaults)
+}
+
+# Plain axes on the given sides, unless the user asked for something else
+# through 'xaxt', 'yaxt' or 'axes'.
+.sword_plain_axes <- function(sides, dots) {
+  if (!is.null(dots$axes)) return(invisible(NULL))
+  for (side in sides) {
+    flag <- if (side == 1L) "xaxt" else "yaxt"
+    if (is.null(dots[[flag]])) .sword_axis(side)
+  }
+  invisible(NULL)
 }
 
 
@@ -1915,12 +2219,13 @@ plot.tors_flat <- function(x, use_scaled = TRUE, top_k = 4L, digits = 3L, ...) {
 #' Plot method for a SWORD forest
 #'
 #' @param x     \code{sword_flat} object from \code{\link{SWORD}}.
-#' @param which \code{"oob"} for OOB MSE convergence curve (requires
-#'   \code{oob = TRUE} at fit time); \code{"vi"} for variable importance
-#'   barplot.
+#' @param which \code{"oob"} for the OOB RMSE as a function of the number of
+#'   trees (requires \code{oob = TRUE} at fit time); \code{"vi"} for the
+#'   variable importance barplot.
 #' @param top_n maximum variables shown when \code{which = "vi"} (default 20).
-#' @param ...   further arguments passed to \code{\link{plot_vi_sword}} when
-#'   \code{which = "vi"}.
+#' @param ...   further arguments passed to \code{plot} (for example
+#'   \code{main}) when \code{which = "oob"}, or to \code{\link{plot_vi_sword}}
+#'   when \code{which = "vi"}.
 #' @return Invisibly returns \code{x}.
 #' @seealso \code{\link{plot_vi_sword}}, \code{\link{plot_oob_fit}},
 #'   \code{\link{pdp_sword}}
@@ -1937,7 +2242,7 @@ plot.tors_flat <- function(x, use_scaled = TRUE, top_k = 4L, digits = 3L, ...) {
 #' @export
 plot.sword_flat <- function(x, which = c("oob", "vi"), top_n = 20L, ...) {
   which <- match.arg(which)
-  if (which == "oob") .plot_oob_convergence(x)
+  if (which == "oob") .plot_oob_convergence(x, ...)
   else                plot_vi_sword(x, top_n = top_n, ...)
   invisible(x)
 }
@@ -1954,7 +2259,9 @@ plot.sword_flat <- function(x, which = c("oob", "vi"), top_n = 20L, ...) {
 #' @param raw    logical; if \code{TRUE} show importances at the dummy-column
 #'   level instead of the original variable level (default \code{FALSE}).
 #' @param main   plot title; \code{NULL} generates a default title.
-#' @param ...    further arguments passed to \code{barplot}.
+#' @param ...    further arguments passed to \code{barplot}. The axis of the
+#'   importances is drawn with plain numbers (no scientific notation) unless
+#'   \code{axes} is given.
 #' @return Invisibly returns the named importance vector (full length, before
 #'   truncation to \code{top_n}).
 #' @seealso \code{\link{VI_SWORD}}, \code{\link{plot.sword_flat}}
@@ -1980,20 +2287,19 @@ plot_vi_sword <- function(forest, top_n = 20L, col = "#3498db",
   vi_plot  <- rev(vi_show)
 
   if (is.null(main))
-    main <- sprintf("SWORD \u2014 Variable Importance  (top %d)", length(vi_plot))
+    main <- sprintf("SWORD - Variable importance (top %d)", length(vi_plot))
 
   max_name <- max(nchar(names(vi_plot)))
   old_mar  <- par(mar = c(4, max_name * 0.55 + 1, 3, 1))
   on.exit(par(old_mar), add = TRUE)
 
-  barplot(vi_plot,
-          horiz  = TRUE,
-          las    = 1L,
-          col    = col,
-          border = NA,
-          xlab   = "Mean deviance reduction",
-          main   = main,
-          ...)
+  dots <- list(...)
+  .sword_merge_call(barplot,
+                    list(height = vi_plot, horiz = TRUE, las = 1L, col = col,
+                         border = NA, xlab = "Mean deviance reduction",
+                         main = main, axes = FALSE),
+                    dots)
+  if (is.null(dots$axes)) .sword_axis(1L)
   invisible(vi)
 }
 
@@ -2022,7 +2328,7 @@ plot_vi_sword <- function(forest, top_n = 20L, col = "#3498db",
 #' plot_oob_fit(forest, y)
 #' }
 #' @export
-plot_oob_fit <- function(forest, y, main = "SWORD \u2014 OOB fit", ...) {
+plot_oob_fit <- function(forest, y, main = "SWORD - OOB fit", ...) {
   yhat <- forest$oob_predictions
   if (is.null(yhat))
     stop("No OOB predictions found. Fit SWORD with oob = TRUE.")
@@ -2035,15 +2341,18 @@ plot_oob_fit <- function(forest, y, main = "SWORD \u2014 OOB fit", ...) {
   r2   <- cor(yh_k, y_k)^2
 
   lims <- range(c(y_k, yh_k))
-  plot(y_k, yh_k,
-       xlab = "Observed", ylab = "OOB predicted",
-       main = main,
-       pch  = 16L, col = adjustcolor("#3498db", 0.5),
-       xlim = lims, ylim = lims,
-       bty  = "l", ...)
+  dots <- list(...)
+  .sword_merge_call(plot,
+                    list(x = y_k, y = yh_k, xlab = "Observed",
+                         ylab = "OOB predicted", main = main, pch = 16L,
+                         col = adjustcolor("#3498db", 0.5), xlim = lims,
+                         ylim = lims, bty = "l", xaxt = "n", yaxt = "n"),
+                    dots)
+  .sword_plain_axes(1:2, dots)
   abline(0, 1, col = "gray50", lty = 2L)
   legend("topleft",
-         legend = sprintf("RMSE=%.3f   MAE=%.3f   R\u00b2=%.3f", rmse, mae, r2),
+         legend = sprintf("RMSE = %s   MAE = %s   R2 = %.3f",
+                          .sword_fmt(rmse), .sword_fmt(mae), r2),
          bty = "n")
 
   invisible(list(rmse = rmse, mae = mae, r2 = r2))
@@ -2055,7 +2364,44 @@ plot_oob_fit <- function(forest, y, main = "SWORD \u2014 OOB fit", ...) {
 #' Computes the marginal effect of a single predictor on forest predictions by
 #' fixing the variable to a grid of values and averaging predictions over the
 #' full data matrix (Friedman 2001). A rug of observed values is added by
-#' default.
+#' default. Optionally, the individual conditional expectation (ICE) curves
+#' of Goldstein et al. (2015), one per row of \code{X}, are returned and drawn
+#' behind the partial dependence, which is their average.
+#'
+#' @details
+#' \strong{Grid.} A numeric predictor with more than 10 distinct values is
+#' profiled on \code{n_grid} equally-spaced points over its observed range;
+#' factors, character columns and numeric predictors with at most 10 distinct
+#' values are profiled on their observed values (levels). Missing values in
+#' \code{var} are ignored when the grid is built; the other columns of
+#' \code{X} must not contain missing values (see
+#' \code{\link{predict.sword_flat}}).
+#'
+#' \strong{ICE curves.} With \code{ice = TRUE} the predictions computed for
+#' the partial dependence are kept instead of being averaged at once, so that
+#' the computing time does not change; the result needs memory for a matrix
+#' with \code{nrow(X)} rows and one column per grid value. All curves are
+#' returned, but at most \code{ice_n} are drawn: when \code{X} has more rows,
+#' \code{ice_n} rows equally spaced in the order of \code{X} are chosen, so
+#' that the plot is reproducible and the state of the random number generator
+#' is left untouched. For a numeric predictor the curves are thin grey lines
+#' and the partial dependence is drawn on top; for a discrete predictor the
+#' bar plot is replaced by one grey line per observation across the levels,
+#' with the partial dependence as connected points. Curves that are not
+#' parallel suggest that the effect of the predictor depends on the others.
+#'
+#' \strong{Interactions.} The strength of interactions (the \eqn{H} statistic
+#' of Friedman and Popescu 2008) is not computed by this package. It can be
+#' obtained with general-purpose packages, such as \pkg{hstats} or \pkg{iml},
+#' which only need a prediction function; \code{predict()} for a
+#' \code{sword_flat} object returns a numeric vector and can be passed to
+#' them, for example (these packages are not required by \pkg{SWORD}):
+#' \preformatted{
+#' pred_fun <- function(object, newdata, ...) predict(object, newdata)
+#' h <- hstats::hstats(forest, X = X, pred_fun = pred_fun)
+#' hstats::h2_pairwise(h)
+#' }
+#' The vignette shows the same computation with \pkg{iml}.
 #'
 #' @param forest \code{sword_flat} object from \code{\link{SWORD}}.
 #' @param X      data.frame of predictor values (same columns used to fit the
@@ -2066,11 +2412,43 @@ plot_oob_fit <- function(forest, y, main = "SWORD \u2014 OOB fit", ...) {
 #' @param rug    logical; add a rug of observed values (default \code{TRUE}).
 #' @param main   plot title; \code{NULL} generates a default title.
 #' @param xlab   x-axis label (default: the variable name).
-#' @param ylab   y-axis label (default \code{"Partial dependence"}).
-#' @param ...    further graphical arguments passed to \code{plot}.
+#' @param ylab   y-axis label; \code{NULL} (default) gives
+#'               \code{"Partial dependence"}, or \code{"Predicted response"}
+#'               when \code{ice = TRUE}.
+#' @param ice    logical; if \code{TRUE}, the individual conditional
+#'               expectation curves are drawn and returned (default
+#'               \code{FALSE}). See Details.
+#' @param ice_n  maximum number of ICE curves drawn (default 200); all curves
+#'               are returned in any case. Used only if \code{ice = TRUE}.
+#' @param ...    further graphical arguments passed to \code{plot}
+#'               (\code{barplot} for a discrete predictor with
+#'               \code{ice = FALSE}). Numeric axes are drawn with plain
+#'               numbers (no scientific notation) unless \code{xaxt},
+#'               \code{yaxt} or \code{axes} are given.
 #' @return Invisibly returns a data.frame with columns \code{x} (grid values,
 #'   numeric for continuous variables or character for discrete/factor variables)
-#'   and \code{yhat} (partial dependence values).
+#'   and \code{yhat} (partial dependence values). With \code{ice = TRUE} the
+#'   data.frame has in addition an attribute \code{"ice"}: a numeric matrix
+#'   with one row per row of \code{X} (same row names) and one column per grid
+#'   value (in the order of \code{x}), whose element \code{[i, j]} is the
+#'   prediction for observation \code{i} with \code{var} set to the
+#'   \code{j}-th grid value. The column means of this matrix are \code{yhat}.
+#'   Subsetting the rows of the data.frame drops the attribute: extract the
+#'   matrix first.
+#' @references
+#' Friedman, J. H. (2001). Greedy function approximation: a gradient boosting
+#' machine. \emph{The Annals of Statistics}, 29(5), 1189--1232.
+#' \doi{10.1214/aos/1013203451}
+#'
+#' Friedman, J. H. and Popescu, B. E. (2008). Predictive learning via rule
+#' ensembles. \emph{The Annals of Applied Statistics}, 2(3), 916--954.
+#' \doi{10.1214/07-AOAS148}
+#'
+#' Goldstein, A., Kapelner, A., Bleich, J. and Pitkin, E. (2015). Peeking
+#' inside the black box: visualizing statistical learning with plots of
+#' individual conditional expectation. \emph{Journal of Computational and
+#' Graphical Statistics}, 24(1), 44--65.
+#' \doi{10.1080/10618600.2014.907095}
 #' @seealso \code{\link{SWORD}}, \code{\link{plot.sword_flat}}
 #' @examples
 #' \donttest{
@@ -2080,16 +2458,33 @@ plot_oob_fit <- function(forest, y, main = "SWORD \u2014 OOB fit", ...) {
 #' y <- X$x1 * 2 - X$x2 + rnorm(150)
 #' forest <- SWORD(X, y, m = 10, oob = FALSE, verbose = FALSE)
 #' pdp_sword(forest, X, "x1")
+#'
+#' ## individual conditional expectation (ICE) curves
+#' pd <- pdp_sword(forest, X, "x1", ice = TRUE)
+#' dim(attr(pd, "ice"))        # 150 observations by 50 grid values
+#' all.equal(colMeans(attr(pd, "ice")), pd$yhat, check.attributes = FALSE)
 #' }
 #' @export
 pdp_sword <- function(forest, X, var, n_grid = 50L, rug = TRUE,
-                      main = NULL, xlab = var,
-                      ylab = "Partial dependence", ...) {
+                      main = NULL, xlab = var, ylab = NULL,
+                      ice = FALSE, ice_n = 200L, ...) {
+  if (!is.data.frame(X))
+    stop("'X' must be a data frame with the predictors used to fit the ",
+         "forest.", call. = FALSE)
+  if (!is.character(var) || length(var) != 1L || is.na(var))
+    stop("'var' must be the name of one column of 'X'.", call. = FALSE)
   if (!var %in% names(X))
     stop("Variable '", var, "' not found in X.")
+  if (!is.logical(ice) || length(ice) != 1L || is.na(ice))
+    stop("'ice' must be TRUE or FALSE.")
+  if (ice && (!is.numeric(ice_n) || length(ice_n) != 1L || is.na(ice_n) ||
+              ice_n < 1))
+    stop("'ice_n' must be a positive number.")
 
   col_vals    <- X[[var]]
-  uniq_vals   <- if (is.factor(col_vals)) levels(col_vals)
+  # Levels absent from X (e.g. unused levels of the training factor) are
+  # not profiled.
+  uniq_vals   <- if (is.factor(col_vals)) levels(droplevels(col_vals))
                  else sort(unique(na.omit(col_vals)))
   is_discrete <- is.factor(col_vals) || is.character(col_vals) ||
                  length(uniq_vals) <= 10L
@@ -2100,9 +2495,13 @@ pdp_sword <- function(forest, X, var, n_grid = 50L, rug = TRUE,
                         length.out = n_grid)
 
   if (is.null(main))
-    main <- sprintf("SWORD \u2014 Partial dependence: %s", var)
+    main <- sprintf("SWORD - Partial dependence: %s", var)
+  if (is.null(ylab))
+    ylab <- if (ice) "Predicted response" else "Partial dependence"
+  dots <- list(...)
 
-  pd <- vapply(grid_vals, function(v) {
+  # Predictions for all rows of X with 'var' set to v.
+  pred_at <- function(v) {
     X_tmp <- X
     if (is.factor(col_vals)) {
       X_tmp[[var]] <- factor(rep(as.character(v), nrow(X)),
@@ -2110,27 +2509,81 @@ pdp_sword <- function(forest, X, var, n_grid = 50L, rug = TRUE,
     } else {
       X_tmp[[var]] <- v
     }
-    mean(predict(forest, X_tmp))
-  }, numeric(1L))
+    predict(forest, X_tmp)
+  }
 
-  if (is_discrete) {
+  if (ice) {
+    ice_mat <- vapply(grid_vals, function(v) as.numeric(pred_at(v)),
+                      numeric(nrow(X)))
+    ice_mat <- matrix(ice_mat, nrow = nrow(X), ncol = length(grid_vals),
+                      dimnames = list(rownames(X), as.character(grid_vals)))
+    # mean() by column, as in the branch below, so that the partial
+    # dependence is the same with and without 'ice'.
+    pd <- vapply(seq_along(grid_vals), function(j) mean(ice_mat[, j]),
+                 numeric(1L))
+    n_draw <- min(nrow(X), as.integer(ice_n))
+    drawn  <- if (n_draw < nrow(X))
+                unique(round(seq(1, nrow(X), length.out = n_draw)))
+              else seq_len(nrow(X))
+    ice_col <- adjustcolor("gray40", if (length(drawn) > 50L) 0.25 else 0.5)
+  } else {
+    pd <- vapply(grid_vals, function(v) mean(pred_at(v)), numeric(1L))
+  }
+
+  if (is_discrete && !ice) {
     old_mar <- par(mar = c(5, 4, 3, 1))
     on.exit(par(old_mar), add = TRUE)
-    barplot(pd,
-            names.arg = as.character(grid_vals),
-            col    = "#3498db",
-            border = NA,
-            xlab   = xlab,
-            ylab   = ylab,
-            main   = main,
-            ...)
+    .sword_merge_call(barplot,
+                      list(height = pd, names.arg = as.character(grid_vals),
+                           col = "#3498db", border = NA, xlab = xlab,
+                           ylab = ylab, main = main, axes = FALSE),
+                      dots)
+    if (is.null(dots$axes)) .sword_axis(2L)
+  } else if (is_discrete) {
+    # ICE for a discrete predictor: one line per observation across levels.
+    k <- length(grid_vals)
+    .sword_pdp_frame(x_range = c(0.75, k + 0.25),
+                     y_range = range(ice_mat[drawn, , drop = FALSE], pd),
+                     list(xlab = xlab, ylab = ylab, main = main, xaxt = "n",
+                          yaxt = "n"),
+                     ...)
+    axis(1L, at = seq_len(k), labels = as.character(grid_vals))
+    .sword_plain_axes(2L, dots)
+    matlines(seq_len(k), t(ice_mat[drawn, , drop = FALSE]),
+             lty = 1L, lwd = 0.5, col = ice_col)
+    lines(seq_len(k), pd, type = "b", pch = 16L, lwd = 2L, col = "#3498db")
+  } else if (ice) {
+    .sword_pdp_frame(x_range = range(grid_vals),
+                     y_range = range(ice_mat[drawn, , drop = FALSE], pd),
+                     list(xlab = xlab, ylab = ylab, main = main, xaxt = "n",
+                          yaxt = "n"),
+                     ...)
+    .sword_plain_axes(1:2, dots)
+    matlines(grid_vals, t(ice_mat[drawn, , drop = FALSE]),
+             lty = 1L, lwd = 0.5, col = ice_col)
+    lines(grid_vals, pd, lwd = 2L, col = "#3498db")
+    if (rug) rug(col_vals, col = adjustcolor("gray40", 0.4))
   } else {
-    plot(grid_vals, pd,
-         type = "l", lwd = 2L, col = "#3498db",
-         xlab = xlab, ylab = ylab, main = main,
-         bty  = "l", ...)
+    .sword_merge_call(plot,
+                      list(x = grid_vals, y = pd, type = "l", lwd = 2L,
+                           col = "#3498db", xlab = xlab, ylab = ylab,
+                           main = main, bty = "l", xaxt = "n", yaxt = "n"),
+                      dots)
+    .sword_plain_axes(1:2, dots)
     if (rug) rug(col_vals, col = adjustcolor("gray40", 0.4))
   }
 
-  invisible(data.frame(x = grid_vals, yhat = pd))
+  out <- data.frame(x = grid_vals, yhat = pd)
+  if (ice) attr(out, "ice") <- ice_mat
+  invisible(out)
+}
+
+# Empty plot region for the ICE displays of pdp_sword(); graphical arguments
+# given by the user in '...' (e.g. 'ylim') replace the defaults.
+.sword_pdp_frame <- function(x_range, y_range, defaults, ...) {
+  args <- c(list(x = x_range, y = y_range, type = "n", xlim = x_range,
+                 ylim = y_range, bty = "l"), defaults)
+  dots <- list(...)
+  args[names(dots)] <- dots
+  do.call(plot, args)
 }

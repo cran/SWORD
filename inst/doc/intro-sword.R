@@ -57,7 +57,7 @@ set.seed(1)
 t_nc2 <- TORS(X_train, y_train, nmin = 15, cp = 0.02, n_top_cor = 2)
 t_nc4 <- TORS(X_train, y_train, nmin = 15, cp = 0.02, n_top_cor = 4)
 
-cat("--- n_top_cor = 2 (default, sparse oblique) ---\n")
+cat("--- n_top_cor = 2 (default) ---\n")
 plot_tors_text(t_nc2, top_k = 2)
 cat("\n--- n_top_cor = 4 (richer oblique splits) ---\n")
 plot_tors_text(t_nc4, top_k = 4)
@@ -113,6 +113,20 @@ for (v in top4)
   pdp_sword(forest, X_train, v, main = paste("PDP:", v))
 par(old_par)
 
+## ----pdp-ice, fig.height=4, fig.width=6---------------------------------------
+pd <- pdp_sword(forest, X_train, "lstat", ice = TRUE, main = "PDP and ICE: lstat")
+dim(attr(pd, "ice"))   # observations by grid values
+
+## ----interactions, eval=FALSE-------------------------------------------------
+# pred_fun <- function(object, newdata, ...) predict(object, newdata)
+# h <- hstats::hstats(forest, X = X_train, pred_fun = pred_fun)
+# hstats::h2_pairwise(h)
+# 
+# p <- iml::Predictor$new(forest, data = X_train, y = y_train,
+#                         predict.function = function(model, newdata)
+#                           predict(model, newdata))
+# iml::Interaction$new(p)
+
 ## ----params-helper, include=FALSE---------------------------------------------
 rmse_f <- function(y, yhat) sqrt(mean((y - yhat)^2))
 p      <- ncol(X_train)
@@ -121,12 +135,15 @@ p      <- ncol(X_train)
 set.seed(42)
 f_pearson <- SWORD(X_train, y_train, m = 20, nmin = 10, cp = 0.01,
                    relation = "Pearson", verbose = FALSE)
-set.seed(42)
-f_mi      <- SWORD(X_train, y_train, m = 20, nmin = 10, cp = 0.01,
-                   relation = "MI",      verbose = FALSE)
+# relation = "MI" needs the 'infotheo' package (suggested, not required)
+has_infotheo <- requireNamespace("infotheo", quietly = TRUE)
+f_mi <- if (has_infotheo)
+  SWORD(X_train, y_train, m = 20, nmin = 10, cp = 0.01,
+        relation = "MI", verbose = FALSE)
 
 cat(sprintf("Pearson  — test RMSE: %.3f\n", rmse_f(y_test, predict(f_pearson, X_test))))
-cat(sprintf("MI       — test RMSE: %.3f\n", rmse_f(y_test, predict(f_mi,      X_test))))
+if (has_infotheo)
+  cat(sprintf("MI       — test RMSE: %.3f\n", rmse_f(y_test, predict(f_mi, X_test))))
 
 ## ----params-weight------------------------------------------------------------
 set.seed(42)
@@ -188,7 +205,7 @@ tbl <- data.frame(
   ),
   Test_RMSE = round(c(
     rmse_f(y_test, predict(f_pearson, X_test)),
-    rmse_f(y_test, predict(f_mi,      X_test)),
+    if (has_infotheo) rmse_f(y_test, predict(f_mi, X_test)) else NA,
     rmse_f(y_test, predict(f_scale,   X_test)),
     rmse_f(y_test, predict(f_robust,  X_test)),
     rmse_f(y_test, predict(f_full,    X_test)),

@@ -9,14 +9,15 @@
 \arguments{
 \item{x}{\code{sword_flat} object from \code{\link{SWORD}}.}
 
-\item{which}{\code{"oob"} for OOB MSE convergence curve (requires
-\code{oob = TRUE} at fit time); \code{"vi"} for variable importance
-barplot.}
+\item{which}{\code{"oob"} for the OOB RMSE as a function of the number of
+trees (requires \code{oob = TRUE} at fit time); \code{"vi"} for the
+variable importance barplot.}
 
 \item{top_n}{maximum variables shown when \code{which = "vi"} (default 20).}
 
-\item{...}{further arguments passed to \code{\link{plot_vi_sword}} when
-\code{which = "vi"}.}
+\item{...}{further arguments passed to \code{plot} (for example
+\code{main}) when \code{which = "oob"}, or to \code{\link{plot_vi_sword}}
+when \code{which = "vi"}.}
 }
 \value{
 Invisibly returns \code{x}.

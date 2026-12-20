@@ -68,11 +68,11 @@ test_that("predict handles unseen factor levels gracefully", {
   y_fac <- X_fac$num + as.integer(X_fac$cat == "A") + rnorm(100)
   forest <- SWORD(X_fac, y_fac, m = 5, oob = FALSE, verbose = FALSE)
 
-  # New data with an unseen level "C" — should not error, maps to zero dummy
+  # New data with an unseen level "C": maps to zero dummies, with a warning
   X_new <- data.frame(num = rnorm(10), cat = factor(c("A", "B", "C", "C",
                                                        "A", "B", "C", "A",
                                                        "B", "C")))
-  expect_no_error(preds <- predict(forest, X_new))
+  expect_warning(preds <- predict(forest, X_new), "not seen during fitting")
   expect_length(preds, 10L)
   expect_true(all(is.finite(preds)))
 })

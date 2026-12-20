@@ -4,7 +4,7 @@
 \alias{plot_oob_fit}
 \title{OOB predicted vs observed scatter plot}
 \usage{
-plot_oob_fit(forest, y, main = "SWORD — OOB fit", ...)
+plot_oob_fit(forest, y, main = "SWORD - OOB fit", ...)
 }
 \arguments{
 \item{forest}{\code{sword_flat} object fit with \code{oob = TRUE}.}

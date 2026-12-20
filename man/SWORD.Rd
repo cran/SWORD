@@ -30,7 +30,7 @@ SWORD(
   n_workers = 1,
   oob = TRUE,
   verbose = FALSE,
-  timeout_tree = 300
+  timeout_tree = NULL
 )
 
 \method{print}{sword_flat}(x, ...)
@@ -53,26 +53,34 @@ formula interface.}
 forests use \code{cp = 0} (full trees) by design: bootstrap sampling provides
 regularisation and unpruned trees maximise diversity.}
 
-\item{n_top_cor}{top-correlated features per split (default 2).}
+\item{n_top_cor}{number of top-ranked predictors per split when
+\code{rand_ntopcor = FALSE} (default 2).}
 
 \item{m}{number of trees (default 100).}
 
-\item{rf_var}{features sub-sampled per split (default ncol(Covariates)).}
+\item{rf_var}{number of predictor columns (after encoding) sampled at
+each node; \code{NULL} (default) uses all columns.}
 
-\item{rand_ntopcor}{randomly draw top-feature cardinality (default TRUE).}
+\item{rand_ntopcor}{if TRUE (default), Random-\eqn{\gamma}: the number of
+predictors per split is drawn from \eqn{\{2, \dots, \mathtt{rf\_var}\}}.}
 
 \item{relation}{\code{"Pearson"} or \code{"MI"}.}
 
 \item{weight_scheme}{\code{"scale"} or \code{"robust"}.}
 
-\item{type_of_svm}{SVM type: \code{"C-classification"} uses \code{cost_c};
-\code{"nu-classification"} uses \code{cost_nu} (default \code{"C-classification"}).}
+\item{type_of_svm}{SVM formulation: \code{"C-classification"} (default)
+uses the cost parameter \code{cost_c}; \code{"nu-classification"} uses
+\code{cost_nu} to set class-specific costs \eqn{C_\pm = 1/(\nu n_\pm)},
+where \eqn{n_\pm} are the class sizes in the node. This is a
+\eqn{\nu}-style parametrisation of the C-SVM solved by the same solver,
+not an exact \eqn{\nu}-SVM: \code{cost_nu} is not guaranteed to bound the
+fraction of margin errors.}
 
 \item{cost_c}{SVM cost parameter C; used when
 \code{type_of_svm = "C-classification"} (default 1).}
 
-\item{cost_nu}{nu parameter; used when
-\code{type_of_svm = "nu-classification"} (default 0.5).}
+\item{cost_nu}{parameter in (0, 1] of the \code{"nu-classification"}
+formulation (default 0.5).}
 
 \item{tolerance}{convergence tolerance for the C++ solver (default 0.001).}
 
@@ -90,14 +98,17 @@ regularisation and unpruned trees maximise diversity.}
 (default 1). The actual parallelism is controlled by the \code{future}
 plan set by the caller.}
 
-\item{oob}{if TRUE, compute oob predictions and metrics (default TRUE).}
+\item{oob}{if TRUE, compute OOB predictions and metrics (default TRUE).}
 
 \item{verbose}{if TRUE, print tree index during sequential fitting (default FALSE).}
 
-\item{timeout_tree}{max seconds per tree; NULL = no limit (default 300). Trees
-that exceed the limit are skipped and excluded from aggregation; the count
-of skipped trees is stored in \code{object$n_skipped} and printed by
-\code{\link{print.sword_flat}}.}
+\item{timeout_tree}{maximum elapsed seconds per tree, or \code{NULL}
+(default) for no limit. Trees that exceed the limit, or fail with an
+error, are skipped and excluded from aggregation, with a warning; the count
+of skipped trees is stored in \code{object$n_skipped}. Because the limit
+depends on the speed of the machine, setting it makes results
+machine-dependent. The limit is set with \code{setTimeLimit()}, which
+replaces any elapsed-time limit set by the caller.}
 
 \item{x}{\code{sword_flat} object (for \code{print}).}
 
@@ -113,9 +124,30 @@ Fits SWORD (Support vector machine Weighted Oblique Random Decision forests),
 a random forest of TORS oblique regression trees. Each tree is trained on a
 bootstrap sample; diversity is further increased by random predictor subspacing
 and optional randomisation of the number of features per split. Out-of-bag
-(oob) predictions and metrics are computed when \code{oob = TRUE}. Parallel
+(OOB) predictions and metrics are computed when \code{oob = TRUE}. Parallel
 fitting is supported via \code{furrr} when the caller sets a \code{future}
 plan before invoking \code{SWORD}.
+}
+\details{
+\strong{Split threshold.} SWORD always uses \code{n_perc = 1} (median
+dichotomisation) for all trees. This is a deliberate design choice: median
+splits are faster and, combined with bootstrap sampling and random-\eqn{\gamma}
+selection, provide sufficient diversity without the overhead of a quantile
+search. Users who require multi-threshold splits should use \code{\link{TORS}}
+directly with \code{n_perc > 1}.
+
+\strong{Reproducibility.} SWORD controls reproducibility through \code{seed_bs}
+rather than the caller's ambient RNG. Internally, bootstrap sample \eqn{i} is
+drawn with \code{set.seed(i + seed_bs)}, and the caller's \code{.Random.seed}
+is restored on exit. This means two calls with the same \code{seed_bs} always
+produce identical forests regardless of any outer \code{set.seed()}. To obtain
+a different forest, change \code{seed_bs}.
+
+\strong{Missing values.} The formula interface applies \code{na.omit} to the
+model frame. The data.frame interface expects complete cases; rows with
+\code{NA} in \code{Covariates} or \code{y} trigger an error with a count of
+the affected rows. Use \code{\link[stats]{na.omit}} or
+\code{\link[stats]{complete.cases}} to pre-clean the data if needed.
 }
 \examples{
 \donttest{
@@ -131,9 +163,9 @@ forest2 <- SWORD(y ~ ., data = cbind(X, y = y), m = 10, verbose = FALSE)
 }
 }
 \references{
-Carta, A. and Frigau, L. (in press). Oblique random forests for regression via
+Carta, A. and Frigau, L. (2026). Oblique random forests for regression via
 weighted support vector machine. \emph{Advances in Data Analysis and
-Classification}.
+Classification}. \doi{10.1007/s11634-026-00719-z}
 
 Carta, A. and Frigau, L. (2025). Tree oblique for regression with weighted
 support vector machine. \emph{Computational Statistics}, \bold{40}, 5257--5291.
@@ -144,7 +176,7 @@ data classification. In \emph{Proceedings of the 2005 IEEE International
 Joint Conference on Neural Networks (IJCNN)}.
 \doi{10.1109/IJCNN.2005.1555965}
 
-Xu, T. et al. (2024). \emph{WeightSVM: Subject/Instance Weighted Support
+Xu, T. (2024). \emph{WeightSVM: Subject Weighted Support
 Vector Machines}. R package version 1.7-16.
 \doi{10.32614/CRAN.package.WeightSVM}
 }

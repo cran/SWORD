@@ -1,11 +1,29 @@
 bibentry(
   "Article",
+  header  = "To cite SWORD in publications, please use:",
   title   = "Oblique Random Forests for Regression via Weighted Support Vector Machine",
   author  = c(person("Andrea", "Carta"), person("Luca", "Frigau")),
   journal = "Advances in Data Analysis and Classification",
-  year    = "in press",
-  note    = "Accepted, in press",
-  textVersion = paste("Carta A, Frigau L (accepted, in press).",
+  year    = "2026",
+  doi     = "10.1007/s11634-026-00719-z",
+  textVersion = paste("Carta A, Frigau L (2026).",
     "Oblique Random Forests for Regression via Weighted Support Vector Machine.",
-    "Advances in Data Analysis and Classification.")
+    "Advances in Data Analysis and Classification.",
+    "doi:10.1007/s11634-026-00719-z")
+)
+
+bibentry(
+  "Article",
+  header  = "For the single oblique tree fitted by TORS(), please also cite:",
+  title   = "Tree Oblique for Regression with Weighted Support Vector Machine",
+  author  = c(person("Andrea", "Carta"), person("Luca", "Frigau")),
+  journal = "Computational Statistics",
+  year    = "2025",
+  volume  = "40",
+  pages   = "5257--5291",
+  doi     = "10.1007/s00180-025-01647-w",
+  textVersion = paste("Carta A, Frigau L (2025).",
+    "Tree Oblique for Regression with Weighted Support Vector Machine.",
+    "Computational Statistics, 40, 5257-5291.",
+    "doi:10.1007/s00180-025-01647-w")
 )

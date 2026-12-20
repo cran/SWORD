@@ -22,7 +22,7 @@ knitr::opts_chunk$set(
 **SWORD** (**S**upport vector machine **W**eighted **O**blique **R**andom
 **D**ecision forests) fits random forests of oblique regression trees.
 Each internal node uses a **Weighted-SVM** classifier with a linear kernel
-to define the oblique splitting hyperplane — a sparse linear combination of
+to define the oblique splitting hyperplane — a linear combination of
 predictors — rather than a single axis-aligned threshold.
 
 The base learner is **TORS** (**T**ree **O**blique for **R**egression with
@@ -82,7 +82,7 @@ cat("Training set:", nrow(X_train), "obs |",
 | Parameter | Meaning | Default |
 |---|---|---|
 | `nmin` | minimum node size | 5 |
-| `cp` | complexity threshold for splitting | 0.01 |
+| `cp` | stopping threshold (see below) | 0.01 |
 | `n_top_cor` | top-correlated features fed to the SVM at each node | 2 |
 | `relation` | feature selection criterion: `"Pearson"` or `"MI"` | `"Pearson"` |
 | `weight_scheme` | observation weighting: `"scale"` or `"robust"` | `"scale"` |
@@ -98,7 +98,11 @@ print(tree)
 
 `plot_tors_text()` prints the tree as an indented list of nodes.  Each
 internal node shows the oblique hyperplane equation (top-`k` largest
-coefficients); each leaf shows the predicted mean.
+coefficients); observations for which the left-hand side is negative go to
+the left child.  Each leaf shows the predicted mean.  By default the
+coefficients refer to the original scale of the predictors; with
+`use_scaled = TRUE` they refer to the predictors standardised at the node,
+so that their magnitudes can be compared.
 
 ```{r tors-text, fig.height=5}
 plot_tors_text(tree, top_k = 3)
@@ -116,10 +120,12 @@ plot(tree)
 
 ### Effect of `cp` on tree size
 
-`cp` is a complexity threshold: a candidate split is accepted only if the
-relative deviance reduction exceeds `cp`.  Larger values lead to earlier
-stopping and shallower trees; `cp = 0` lets the tree grow until every node
-reaches `nmin`.
+`cp` is a stopping threshold: a node is split only if the deviance of the two
+children it would produce, divided by the deviance of the whole training set
+(the root), is at least `cp`; otherwise the node becomes a leaf.  Nodes whose
+remaining deviance is small relative to the root are therefore not split
+further, so larger values lead to earlier stopping and shallower trees;
+`cp = 0` lets the tree grow until every node reaches `nmin`.
 
 ```{r tors-cp}
 set.seed(1)
@@ -137,7 +143,7 @@ print(cp_tbl, row.names = FALSE)
 ```
 
 With `cp = 0` the tree grows until every node reaches `nmin`, producing the
-deepest structure; increasing `cp` results in more aggressive pruning and
+deepest structure; increasing `cp` stops the growth earlier and gives
 shallower trees.
 
 ### Effect of `n_top_cor` on split richness
@@ -152,7 +158,7 @@ set.seed(1)
 t_nc2 <- TORS(X_train, y_train, nmin = 15, cp = 0.02, n_top_cor = 2)
 t_nc4 <- TORS(X_train, y_train, nmin = 15, cp = 0.02, n_top_cor = 4)
 
-cat("--- n_top_cor = 2 (default, sparse oblique) ---\n")
+cat("--- n_top_cor = 2 (default) ---\n")
 plot_tors_text(t_nc2, top_k = 2)
 cat("\n--- n_top_cor = 4 (richer oblique splits) ---\n")
 plot_tors_text(t_nc4, top_k = 4)
@@ -274,6 +280,34 @@ for (v in top4)
 par(old_par)
 ```
 
+With `ice = TRUE` the individual conditional expectation (ICE) curves of
+Goldstein et al. (2015), one per observation, are drawn in grey behind the
+partial dependence, which is their average.  Curves that are not parallel
+suggest that the effect of the predictor depends on the values of the others.
+All curves are returned as the attribute `"ice"` of the result; at most `ice_n`
+of them (default 200) are drawn.
+
+```{r pdp-ice, fig.height=4, fig.width=6}
+pd <- pdp_sword(forest, X_train, "lstat", ice = TRUE, main = "PDP and ICE: lstat")
+dim(attr(pd, "ice"))   # observations by grid values
+```
+
+SWORD does not compute measures of interaction strength such as the $H$
+statistic of Friedman and Popescu (2008).  They can be obtained with
+general-purpose packages that only need a prediction function, for example
+**hstats** or **iml** (code not run here):
+
+```{r interactions, eval=FALSE}
+pred_fun <- function(object, newdata, ...) predict(object, newdata)
+h <- hstats::hstats(forest, X = X_train, pred_fun = pred_fun)
+hstats::h2_pairwise(h)
+
+p <- iml::Predictor$new(forest, data = X_train, y = y_train,
+                        predict.function = function(model, newdata)
+                          predict(model, newdata))
+iml::Interaction$new(p)
+```
+
 ---
 
 ## Parameter sensitivity in SWORD
@@ -299,12 +333,15 @@ associations between each predictor and the response.
 set.seed(42)
 f_pearson <- SWORD(X_train, y_train, m = 20, nmin = 10, cp = 0.01,
                    relation = "Pearson", verbose = FALSE)
-set.seed(42)
-f_mi      <- SWORD(X_train, y_train, m = 20, nmin = 10, cp = 0.01,
-                   relation = "MI",      verbose = FALSE)
+# relation = "MI" needs the 'infotheo' package (suggested, not required)
+has_infotheo <- requireNamespace("infotheo", quietly = TRUE)
+f_mi <- if (has_infotheo)
+  SWORD(X_train, y_train, m = 20, nmin = 10, cp = 0.01,
+        relation = "MI", verbose = FALSE)
 
 cat(sprintf("Pearson  — test RMSE: %.3f\n", rmse_f(y_test, predict(f_pearson, X_test))))
-cat(sprintf("MI       — test RMSE: %.3f\n", rmse_f(y_test, predict(f_mi,      X_test))))
+if (has_infotheo)
+  cat(sprintf("MI       — test RMSE: %.3f\n", rmse_f(y_test, predict(f_mi, X_test))))
 ```
 
 Both criteria are competitive on continuous predictors; `"MI"` may offer an
@@ -424,7 +461,7 @@ tbl <- data.frame(
   ),
   Test_RMSE = round(c(
     rmse_f(y_test, predict(f_pearson, X_test)),
-    rmse_f(y_test, predict(f_mi,      X_test)),
+    if (has_infotheo) rmse_f(y_test, predict(f_mi, X_test)) else NA,
     rmse_f(y_test, predict(f_scale,   X_test)),
     rmse_f(y_test, predict(f_robust,  X_test)),
     rmse_f(y_test, predict(f_full,    X_test)),
@@ -491,6 +528,7 @@ predict(forest2, Boston[test, ])
 | OOB scatter | `plot_oob_fit(forest, y)` |
 | OIW-VI (variable importance) | `VI_SWORD(forest)` / `plot_vi_sword(forest)` |
 | Partial dependence | `pdp_sword(forest, X, "varname")` |
+| ICE curves | `pdp_sword(forest, X, "varname", ice = TRUE)` |
 | Tree text print | `plot_tors_text(tree)` |
 | Tree graph | `plot(tree)` |
 
@@ -498,18 +536,28 @@ predict(forest2, Boston[test, ])
 
 ## References
 
-Carta, A. and Frigau, L. (in press). Oblique random forests for regression via weighted
+Carta, A. and Frigau, L. (2026). Oblique random forests for regression via weighted
 support vector machine. *Advances in Data Analysis and Classification*.
+[doi:10.1007/s11634-026-00719-z](https://doi.org/10.1007/s11634-026-00719-z)
 
 Carta, A. and Frigau, L. (2025). Tree oblique for regression with weighted
 support vector machine. *Computational Statistics*, **40**, 5257–5291.
 <https://doi.org/10.1007/s00180-025-01647-w>
+
+Friedman, J. H. and Popescu, B. E. (2008). Predictive learning via rule
+ensembles. *The Annals of Applied Statistics*, **2**(3), 916–954.
+<https://doi.org/10.1214/07-AOAS148>
+
+Goldstein, A., Kapelner, A., Bleich, J. and Pitkin, E. (2015). Peeking inside
+the black box: visualizing statistical learning with plots of individual
+conditional expectation. *Journal of Computational and Graphical Statistics*,
+**24**(1), 44–65. <https://doi.org/10.1080/10618600.2014.907095>
 
 Yang, X., Song, Q. and Cao, A. (2005). Weighted support vector machine for
 data classification. In *Proceedings of the 2005 IEEE International Joint
 Conference on Neural Networks (IJCNN)*.
 <https://doi.org/10.1109/IJCNN.2005.1555965>
 
-Xu, T. et al. (2024). *WeightSVM: Subject/Instance Weighted Support Vector
+Xu, T. (2024). *WeightSVM: Subject Weighted Support Vector
 Machines*. R package version 1.7-16.
 <https://doi.org/10.32614/CRAN.package.WeightSVM>

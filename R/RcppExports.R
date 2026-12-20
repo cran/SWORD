@@ -19,7 +19,7 @@
 #' Joint Conference on Neural Networks (IJCNN)}.
 #' \doi{10.1109/IJCNN.2005.1555965}
 #'
-#' Xu, T. et al. (2024). \emph{WeightSVM: Subject/Instance Weighted Support
+#' Xu, T. (2024). \emph{WeightSVM: Subject Weighted Support
 #' Vector Machines}. R package version 1.7-16.
 #' \doi{10.32614/CRAN.package.WeightSVM}
 wsvm_cd_cpp <- function(x, y_bin, w_obs, C = 1.0, max_iter = 5000L, tol = 1e-3) {

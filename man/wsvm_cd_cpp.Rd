@@ -32,7 +32,7 @@ data classification. In \emph{Proceedings of the 2005 IEEE International
 Joint Conference on Neural Networks (IJCNN)}.
 \doi{10.1109/IJCNN.2005.1555965}
 
-Xu, T. et al. (2024). \emph{WeightSVM: Subject/Instance Weighted Support
+Xu, T. (2024). \emph{WeightSVM: Subject Weighted Support
 Vector Machines}. R package version 1.7-16.
 \doi{10.32614/CRAN.package.WeightSVM}
 }

@@ -4,8 +4,14 @@
 \alias{predict.sword_flat}
 \title{Predict from a fitted SWORD forest}
 \usage{
-\method{predict}{sword_flat}(object, newdata, aggregate = TRUE,
-  interval = c("none", "prediction"), level = 0.95, ...)
+\method{predict}{sword_flat}(
+  object,
+  newdata,
+  aggregate = TRUE,
+  interval = c("none", "prediction"),
+  level = 0.95,
+  ...
+)
 }
 \arguments{
 \item{object}{\code{sword_flat} object from \code{\link{SWORD}}.}
@@ -16,9 +22,9 @@
 If \code{FALSE} return an \eqn{n \times m} matrix of per-tree predictions.}
 
 \item{interval}{Character; \code{"none"} (default) or \code{"prediction"}.
-When \code{"prediction"}, returns a three-column matrix with columns
-\code{fit}, \code{lwr}, and \code{upr} from empirical quantiles across trees.
-Ignored when \code{aggregate = FALSE}.}
+When \code{"prediction"}, the function returns a three-column matrix with
+columns \code{fit}, \code{lwr}, and \code{upr} built from the empirical
+quantiles of the per-tree predictions.  Ignored when \code{aggregate = FALSE}.}
 
 \item{level}{Confidence level for the prediction interval (default \code{0.95}).
 Ignored unless \code{interval = "prediction"}.}

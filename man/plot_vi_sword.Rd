@@ -25,7 +25,9 @@ level instead of the original variable level (default \code{FALSE}).}
 
 \item{main}{plot title; \code{NULL} generates a default title.}
 
-\item{...}{further arguments passed to \code{barplot}.}
+\item{...}{further arguments passed to \code{barplot}. The axis of the
+importances is drawn with plain numbers (no scientific notation) unless
+\code{axes} is given.}
 }
 \value{
 Invisibly returns the named importance vector (full length, before

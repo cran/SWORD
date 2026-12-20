@@ -12,7 +12,9 @@ pdp_sword(
   rug = TRUE,
   main = NULL,
   xlab = var,
-  ylab = "Partial dependence",
+  ylab = NULL,
+  ice = FALSE,
+  ice_n = 200L,
   ...
 )
 }
@@ -33,20 +35,77 @@ observed range (default 50).}
 
 \item{xlab}{x-axis label (default: the variable name).}
 
-\item{ylab}{y-axis label (default \code{"Partial dependence"}).}
+\item{ylab}{y-axis label; \code{NULL} (default) gives
+\code{"Partial dependence"}, or \code{"Predicted response"}
+when \code{ice = TRUE}.}
 
-\item{...}{further graphical arguments passed to \code{plot}.}
+\item{ice}{logical; if \code{TRUE}, the individual conditional
+expectation curves are drawn and returned (default
+\code{FALSE}). See Details.}
+
+\item{ice_n}{maximum number of ICE curves drawn (default 200); all curves
+are returned in any case. Used only if \code{ice = TRUE}.}
+
+\item{...}{further graphical arguments passed to \code{plot}
+(\code{barplot} for a discrete predictor with
+\code{ice = FALSE}). Numeric axes are drawn with plain
+numbers (no scientific notation) unless \code{xaxt},
+\code{yaxt} or \code{axes} are given.}
 }
 \value{
 Invisibly returns a data.frame with columns \code{x} (grid values,
   numeric for continuous variables or character for discrete/factor variables)
-  and \code{yhat} (partial dependence values).
+  and \code{yhat} (partial dependence values). With \code{ice = TRUE} the
+  data.frame has in addition an attribute \code{"ice"}: a numeric matrix
+  with one row per row of \code{X} (same row names) and one column per grid
+  value (in the order of \code{x}), whose element \code{[i, j]} is the
+  prediction for observation \code{i} with \code{var} set to the
+  \code{j}-th grid value. The column means of this matrix are \code{yhat}.
+  Subsetting the rows of the data.frame drops the attribute: extract the
+  matrix first.
 }
 \description{
 Computes the marginal effect of a single predictor on forest predictions by
 fixing the variable to a grid of values and averaging predictions over the
 full data matrix (Friedman 2001). A rug of observed values is added by
-default.
+default. Optionally, the individual conditional expectation (ICE) curves
+of Goldstein et al. (2015), one per row of \code{X}, are returned and drawn
+behind the partial dependence, which is their average.
+}
+\details{
+\strong{Grid.} A numeric predictor with more than 10 distinct values is
+profiled on \code{n_grid} equally-spaced points over its observed range;
+factors, character columns and numeric predictors with at most 10 distinct
+values are profiled on their observed values (levels). Missing values in
+\code{var} are ignored when the grid is built; the other columns of
+\code{X} must not contain missing values (see
+\code{\link{predict.sword_flat}}).
+
+\strong{ICE curves.} With \code{ice = TRUE} the predictions computed for
+the partial dependence are kept instead of being averaged at once, so that
+the computing time does not change; the result needs memory for a matrix
+with \code{nrow(X)} rows and one column per grid value. All curves are
+returned, but at most \code{ice_n} are drawn: when \code{X} has more rows,
+\code{ice_n} rows equally spaced in the order of \code{X} are chosen, so
+that the plot is reproducible and the state of the random number generator
+is left untouched. For a numeric predictor the curves are thin grey lines
+and the partial dependence is drawn on top; for a discrete predictor the
+bar plot is replaced by one grey line per observation across the levels,
+with the partial dependence as connected points. Curves that are not
+parallel suggest that the effect of the predictor depends on the others.
+
+\strong{Interactions.} The strength of interactions (the \eqn{H} statistic
+of Friedman and Popescu 2008) is not computed by this package. It can be
+obtained with general-purpose packages, such as \pkg{hstats} or \pkg{iml},
+which only need a prediction function; \code{predict()} for a
+\code{sword_flat} object returns a numeric vector and can be passed to
+them, for example (these packages are not required by \pkg{SWORD}):
+\preformatted{
+pred_fun <- function(object, newdata, ...) predict(object, newdata)
+h <- hstats::hstats(forest, X = X, pred_fun = pred_fun)
+hstats::h2_pairwise(h)
+}
+The vignette shows the same computation with \pkg{iml}.
 }
 \examples{
 \donttest{
@@ -56,7 +115,27 @@ X <- data.frame(matrix(rnorm(150 * 5), 150, 5,
 y <- X$x1 * 2 - X$x2 + rnorm(150)
 forest <- SWORD(X, y, m = 10, oob = FALSE, verbose = FALSE)
 pdp_sword(forest, X, "x1")
+
+## individual conditional expectation (ICE) curves
+pd <- pdp_sword(forest, X, "x1", ice = TRUE)
+dim(attr(pd, "ice"))        # 150 observations by 50 grid values
+all.equal(colMeans(attr(pd, "ice")), pd$yhat, check.attributes = FALSE)
 }
+}
+\references{
+Friedman, J. H. (2001). Greedy function approximation: a gradient boosting
+machine. \emph{The Annals of Statistics}, 29(5), 1189--1232.
+\doi{10.1214/aos/1013203451}
+
+Friedman, J. H. and Popescu, B. E. (2008). Predictive learning via rule
+ensembles. \emph{The Annals of Applied Statistics}, 2(3), 916--954.
+\doi{10.1214/07-AOAS148}
+
+Goldstein, A., Kapelner, A., Bleich, J. and Pitkin, E. (2015). Peeking
+inside the black box: visualizing statistical learning with plots of
+individual conditional expectation. \emph{Journal of Computational and
+Graphical Statistics}, 24(1), 44--65.
+\doi{10.1080/10618600.2014.907095}
 }
 \seealso{
 \code{\link{SWORD}}, \code{\link{plot.sword_flat}}

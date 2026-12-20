@@ -41,30 +41,47 @@ TORS(
 
 \item{minleaf}{minimum leaf size after a split (default round(nmin/3)).}
 
-\item{cp}{complexity parameter: minimum relative post-split deviance
-(default 0.01; use 0 to grow the full tree).}
+\item{cp}{stopping threshold (default 0.01; use 0 to grow the full
+tree). A node is split only if the deviance of its two children, divided
+by the deviance at the root, is at least \code{cp}; otherwise it becomes a
+leaf.}
 
-\item{n_perc}{number of candidate quantile thresholds per split (default 1).}
+\item{n_perc}{number of candidate split thresholds to evaluate per node
+(default 1). When \code{n_perc = 1} the response is dichotomised at its
+median (the recommended setting). When \code{n_perc > 1} the algorithm
+evaluates that many evenly-spaced quantile thresholds and picks the one
+that minimises node deviance, at the cost of higher computation.}
 
-\item{n_top_cor}{number of top-correlated features per split (default 2).}
+\item{n_top_cor}{number (integer >= 1) of top-ranked predictors passed to
+the weighted SVM at each node when \code{rand_ntopcor = FALSE} (default 2).}
 
-\item{rf_var}{features randomly sub-sampled per split (default ncol(Covariates)).}
+\item{rf_var}{number of predictor columns (after one-hot encoding)
+randomly sampled at each node, an integer between 1 and the number of
+columns; \code{NULL} (default) uses all columns.}
 
-\item{rand_ntopcor}{if TRUE, randomly draw the cardinality of top features (default FALSE).}
+\item{rand_ntopcor}{if TRUE, the number of predictors passed to the weighted
+SVM is drawn uniformly from \eqn{\{2, \dots, \mathtt{rf\_var}\}} at each
+node (Random-\eqn{\gamma}; default FALSE).}
 
-\item{relation}{feature selection criterion: \code{"Pearson"} or \code{"MI"}.}
+\item{relation}{relevance criterion used to rank the predictors:
+\code{"Pearson"} or \code{"MI"} (mutual information, requires
+\pkg{infotheo}). Values are matched exactly.}
 
 \item{weight_scheme}{observation weighting: \code{"scale"} or \code{"robust"}.}
 
-\item{type_of_svm}{SVM type: \code{"C-classification"} uses the cost parameter
-\code{cost_c}; \code{"nu-classification"} uses \code{cost_nu} (fraction of
-margin errors/support vectors, in (0, 1]).}
+\item{type_of_svm}{SVM formulation: \code{"C-classification"} (default)
+uses the cost parameter \code{cost_c}; \code{"nu-classification"} uses
+\code{cost_nu} to set class-specific costs \eqn{C_\pm = 1/(\nu n_\pm)},
+where \eqn{n_\pm} are the class sizes in the node. This is a
+\eqn{\nu}-style parametrisation of the C-SVM solved by the same solver,
+not an exact \eqn{\nu}-SVM: \code{cost_nu} is not guaranteed to bound the
+fraction of margin errors.}
 
 \item{cost_c}{SVM cost parameter C; used when
 \code{type_of_svm = "C-classification"} (default 1).}
 
-\item{cost_nu}{nu parameter; used when
-\code{type_of_svm = "nu-classification"} (default 0.5).}
+\item{cost_nu}{parameter in (0, 1] of the \code{"nu-classification"}
+formulation (default 0.5).}
 
 \item{tolerance}{convergence tolerance for the C++ solver (default 0.001).}
 
@@ -80,9 +97,11 @@ An object of class \code{"tors_flat"}.
 \description{
 Grows one Tree Oblique for Regression with weighted SVM (TORS). At each
 internal node a Weighted-SVM classifier with a linear kernel defines the
-oblique splitting hyperplane as a sparse linear combination of predictors.
-The tree is stored in a flat (parallel vector) representation for memory
-efficiency and fast prediction.
+oblique splitting hyperplane as a linear combination of the predictors
+selected at that node. The tree is stored in a flat (parallel vector)
+representation; the split coefficients are stored as sparse matrices
+(\code{coeffs} on the original scale, \code{scaled_coeffs} on the scale
+standardised at the node), with one row per node.
 }
 \examples{
 set.seed(1)
@@ -105,7 +124,7 @@ data classification. In \emph{Proceedings of the 2005 IEEE International
 Joint Conference on Neural Networks (IJCNN)}.
 \doi{10.1109/IJCNN.2005.1555965}
 
-Xu, T. et al. (2024). \emph{WeightSVM: Subject/Instance Weighted Support
+Xu, T. (2024). \emph{WeightSVM: Subject Weighted Support
 Vector Machines}. R package version 1.7-16.
 \doi{10.32614/CRAN.package.WeightSVM}
 }
